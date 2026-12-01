@@ -357,6 +357,147 @@ def datetime_literals(toks: list[tr.Tok]) -> list[tr.Tok]:
     return out
 
 
+# --------------------------------------------------------------------------- #
+#  Text compared with a number: MySQL compares both as DOUBLE
+# --------------------------------------------------------------------------- #
+# `zip = 2134`, `code > 5`, `s IN (1, 2)`, `'0.01' = 0`: MySQL turns the text into its
+# leading number ('02134' -> 2134, '10abc' -> 10, 'abc' -> 0). DuckDB casts the text to the
+# literal's type instead and fails on '10' -> DECIMAL(3,2) or 'abc' -> INTEGER. The column
+# type is only known when the query runs, so the rewrite decides there with typeof():
+# numbers and dates keep the original comparison untouched.
+_CMP_OPS = {"=", "<>", "!=", "<", ">", "<=", ">="}
+_ARITH = {"+", "-", "*", "/", "%", "||", "&&", ".", "::", "^", "&", "|", "<<", ">>"}
+_ARITH_WORDS = {"DIV", "MOD", "BINARY", "INTERVAL", "COLLATE", "ESCAPE"}
+_NOT_OPERAND = {"END", "NULL", "TRUE", "FALSE", "ALL", "ANY", "SOME", "SELECT", "THEN",
+                "ELSE", "WHEN", "AND", "OR", "NOT", "ON", "WHERE", "HAVING", "IN"}
+_SKIP_STATEMENTS = {"UPDATE", "INSERT", "REPLACE", "SET", "CREATE", "ALTER", "CALL", "DO"}
+_TEXT_NUM = (r"(CASE WHEN {x} IS NULL THEN NULL ELSE COALESCE(TRY_CAST(regexp_extract("
+             r"CAST({x} AS VARCHAR), '^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?') "
+             r"AS DOUBLE), 0) END)")
+
+
+def _operand_start(toks, end: int) -> int:
+    """Start of a column reference / text literal ending at toks[end], else -1."""
+    t = toks[end]
+    if t.kind == tr.STR:
+        return end
+    if t.kind not in (tr.WORD, tr.BQ, tr.DQ) or (t.kind == tr.WORD and t.upper in _NOT_OPERAND):
+        return -1
+    start = end
+    while True:
+        p = tr.prev_sig(toks, start)
+        if p >= 0 and toks[p].is_punct("."):
+            q = tr.prev_sig(toks, p)
+            if q >= 0 and toks[q].kind in (tr.WORD, tr.BQ, tr.DQ):
+                start = q
+                continue
+            return -1
+        return start
+
+
+def _operand_end(toks, start: int) -> int:
+    t = toks[start]
+    if t.kind == tr.STR:
+        return start
+    if t.kind not in (tr.WORD, tr.BQ, tr.DQ) or (t.kind == tr.WORD and t.upper in _NOT_OPERAND):
+        return -1
+    end = start
+    while True:
+        n = tr.next_sig(toks, end)
+        if n < len(toks) and toks[n].is_punct("."):
+            m = tr.next_sig(toks, n)
+            if m < len(toks) and toks[m].kind in (tr.WORD, tr.BQ, tr.DQ):
+                end = m
+                continue
+            return -1
+        if n < len(toks) and toks[n].is_punct("("):
+            return -1                                   # a function call, not a column
+        return end
+
+
+def _number_at(toks, i: int) -> int:
+    """End index of a numeric literal (optional sign) starting at toks[i], else -1."""
+    if i < len(toks) and toks[i].is_punct("+", "-"):
+        i = tr.next_sig(toks, i)
+    if i < len(toks) and toks[i].kind == tr.NUM and not toks[i].text.lower().startswith("0x"):
+        return i
+    return -1
+
+
+def _free_before(toks, i: int) -> bool:
+    p = tr.prev_sig(toks, i)
+    return p < 0 or not ((toks[p].kind == tr.PUNCT and toks[p].text in _ARITH)
+                         or (toks[p].kind == tr.WORD and toks[p].upper in _ARITH_WORDS))
+
+
+def _free_after(toks, i: int) -> bool:
+    n = tr.next_sig(toks, i)
+    return n >= len(toks) or not ((toks[n].kind == tr.PUNCT and toks[n].text in _ARITH)
+                                  or (toks[n].kind == tr.WORD and toks[n].upper in _ARITH_WORDS))
+
+
+def text_number_compare(toks: list[tr.Tok]) -> list[tr.Tok]:
+    # SET a = 1 is an assignment; the translated text of an INSERT / UPDATE may not start
+    # with its verb (ON CONFLICT DO UPDATE SET ...), so look at every word
+    if any(t.kind == tr.WORD and t.upper in _SKIP_STATEMENTS for t in toks):
+        return toks
+    spans: list[tuple[int, int, str, str]] = []       # (start, end, operand, rest-with-op)
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        found = None
+        if t.kind == tr.PUNCT and t.text in _CMP_OPS:
+            left_end, right = tr.prev_sig(toks, i), tr.next_sig(toks, i)
+            if left_end >= 0:
+                s = _operand_start(toks, left_end)
+                num_end = _number_at(toks, right)
+                if s >= 0 and num_end >= 0 and _free_before(toks, s) and _free_after(toks, num_end):
+                    found = (s, num_end, tr.text_of(toks[s:left_end + 1]),
+                             "{x} " + tr.text_of(toks[i:num_end + 1]))
+            if found is None and left_end >= 0 and right < len(toks):
+                num_start = left_end
+                p = tr.prev_sig(toks, num_start)
+                if p >= 0 and toks[p].is_punct("+", "-") and _free_before(toks, p):
+                    num_start = p
+                e = _operand_end(toks, right)
+                if (toks[left_end].kind == tr.NUM and not toks[left_end].text.lower().startswith("0x")
+                        and e >= 0 and _free_before(toks, num_start) and _free_after(toks, e)):
+                    found = (num_start, e, tr.text_of(toks[right:e + 1]),
+                             tr.text_of(toks[num_start:i + 1]) + " {x}")
+        elif t.is_word("IN"):
+            k = tr.prev_sig(toks, i)
+            negate = k >= 0 and toks[k].is_word("NOT")
+            left_end = tr.prev_sig(toks, k) if negate else k
+            o = tr.next_sig(toks, i)
+            if left_end >= 0 and o < len(toks) and toks[o].is_punct("("):
+                close = tr.match_paren(toks, o)
+                s = _operand_start(toks, left_end)
+                items = tr.split_args(toks, o + 1, close) if close > 0 else []
+                numeric = items and all(
+                    (lambda sig: sig and _number_at(sig, 0) == len(sig) - 1)(tr.strip(a)) for a in items)
+                if s >= 0 and numeric and _free_before(toks, s):
+                    found = (s, close, tr.text_of(toks[s:left_end + 1]),
+                             "{x} " + tr.text_of(toks[(k if negate else i):close + 1]))
+        if found:
+            spans.append(found)
+            i = found[1] + 1
+        else:
+            i += 1
+    if not spans:
+        return toks
+    out: list[tr.Tok] = []
+    pos = 0
+    for start, end, x, rest in spans:
+        out.extend(toks[pos:start])
+        conv = _TEXT_NUM.format(x=x)
+        text = (f"(CASE WHEN typeof({x}) = 'VARCHAR' THEN {rest.format(x=conv)} "
+                f"ELSE {rest.format(x=x)} END)")
+        out.extend(tr.tokenize_plain(text))
+        pos = end + 1
+    out.extend(toks[pos:])
+    return out
+
+
 # a bound such as '2024-01-31' is already midnight, which is what MySQL compares with
 PRELUDE: list[str] = []
 HANDLERS: dict = {

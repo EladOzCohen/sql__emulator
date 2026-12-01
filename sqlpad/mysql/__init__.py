@@ -59,6 +59,8 @@ def build_translator() -> Translator:
         t.add_handlers(m.HANDLERS)
         t.pre_rules.extend(m.PRE_RULES)
         t.post_rules.extend(m.POST_RULES)
+    # last: works on the final DuckDB text, so no handler rewrites the CASE it builds
+    t.post_rules.append(semantics.text_number_compare)
     return t
 
 
