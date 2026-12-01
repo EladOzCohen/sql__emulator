@@ -171,18 +171,25 @@ are rolled back on the server; `SET sql_mode` / `SET NAMES` are undone after run
 `SQLPAD_MYSQL=1 python tests/compat/vs_server.py [-v]` does the same for manual cases.
 
 First result: analytics, functions, names, smoke and 476/477 manual cases agree with the
-server; no wrong value on analyst queries. Real differences found, not yet fixed:
-- ROUND on DOUBLE / text rounds half away from zero here; MySQL rounds approximate
-  values half to even (`ROUND(2.5e0)` = 2, `ROUND('12.345', 2)` = 12.34). test_adversarial
-  expects 12.35 (BAD-EXPECT).
-- `DATEDIFF(..) - DENSE_RANK() OVER (..)` going negative: MySQL errors (BIGINT UNSIGNED
-  out of range, ranks are unsigned); SQLPad returns a value (gaps-and-islands!).
+server; no wrong value on analyst queries.
+Fixed since (2026-12-01): ROUND of approximate values (text, `2.5e0`, SQRT/POW/STDDEV/...)
+now uses MySQL's rint() (half to even on the double: `ROUND(2.5e0)` = 2,
+`ROUND('12.345', 2)` = 12.34, `ROUND('abc', 1)` = 0) in `semantics.py`; exact values and
+CSV decimal columns keep half away from zero. Tests corrected from the server: ROUND
+expectation, `GROUP BY user_id` without a PK (MySQL rejects), `POSITIONAL JOIN` (valid:
+an alias). KNOWN: adversarial 6, syntax 39.
+Still open (server-verified):
+- Text column compared with a number: `s = 0.01` / `s = 0` errors here when a value is
+  not numeric ('10' to DECIMAL(3,2), 'abc'); MySQL compares as DOUBLE ('abc' = 0 is 1).
+  Needs the column type at translation time (lint has the schema, translate does not).
+- `DATEDIFF(..) - DENSE_RANK() OVER (..)` going negative: MySQL errors (ERROR 1690
+  BIGINT UNSIGNED out of range: ROW_NUMBER/RANK/DENSE_RANK are unsigned); SQLPad returns
+  a value (gaps-and-islands). DuckDB UBIGINT arithmetic is inconsistent (INTEGER - UBIGINT
+  gives HUGEINT -1, literal - UBIGINT errors), so a cast alone does not emulate it.
 - `'0.01' = 0` (MySQL 0, here 1); `CAST(1 - 2 AS UNSIGNED)`; derived table with
   duplicate column names; USE/FORCE INDEX of a missing index; FK to a missing table.
 - `SET sql_mode = ''` is accepted but ignored (MySQL then allows loose GROUP BY).
-- Bad tests: `GROUP BY user_id` on a table without a PK (2, test_syntax) and
-  `POSITIONAL JOIN` (MySQL reads POSITIONAL as an alias).
-Next for the emulator: fix those, then generate many more analyst queries and compare.
+Next for the emulator: those, then generate many more analyst queries and compare.
 Use only synthetic or sample data for this: no data received from third parties.
 
 ## Dialect layer (how MySQL / BigQuery work)

@@ -170,9 +170,13 @@ def clauses(q):
     q.expect("SELECT user_id FROM users WHERE user_id = 1 LOCK IN SHARE MODE", [(1,)])
     q.expect_ok("SELECT country, COUNT(*) FROM users GROUP BY country WITH ROLLUP")
     q.expect_ok("SELECT country, COUNT(*) FROM users GROUP BY 1 ORDER BY COUNT(*) DESC")
-    q.expect("SELECT user_id, name FROM users GROUP BY user_id ORDER BY user_id LIMIT 1", [(1, "Alice")])
-    q.expect("SELECT u.name, COUNT(*) FROM users u JOIN events e ON e.user_id = u.user_id "
-             "GROUP BY u.user_id ORDER BY u.user_id LIMIT 1", [("Alice", 6)])
+    # `users` has no primary key, so MySQL 8 rejects these (ONLY_FULL_GROUP_BY; checked on
+    # a real server). GROUP BY <primary key> is covered with pk_users in test_analytics.
+    q.expect_error("SELECT user_id, name FROM users GROUP BY user_id ORDER BY user_id LIMIT 1")
+    q.expect_error("SELECT u.name, COUNT(*) FROM users u JOIN events e ON e.user_id = u.user_id "
+                   "GROUP BY u.user_id ORDER BY u.user_id LIMIT 1")
+    # valid MySQL: POSITIONAL is read as the alias of users (then a plain cross join)
+    q.expect("SELECT COUNT(*) FROM users POSITIONAL JOIN events", [(98,)])
     q.expect("SELECT user_id FROM users ORDER BY FIELD(user_id, 3, 1) DESC, user_id LIMIT 2", [(1,), (3,)])
     q.expect("SELECT referrer_id FROM users ORDER BY referrer_id LIMIT 1", [(None,)])
     q.expect("SELECT referrer_id FROM users ORDER BY referrer_id DESC LIMIT 1", [(3,)])
@@ -368,7 +372,6 @@ INVALID = [
     "SELECT * FROM users u ANTI JOIN events e ON u.user_id = e.user_id",
     "SELECT * FROM users u SEMI JOIN events e ON u.user_id = e.user_id",
     "SELECT * FROM events e ASOF JOIN users u ON e.user_id = u.user_id AND e.event_date >= u.signup_date",
-    "SELECT * FROM users POSITIONAL JOIN events",
     "SELECT [1, 2, 3]",
     "SELECT {'a': 1}",
     "SELECT LIST(user_id) FROM users",

@@ -15,6 +15,47 @@ from .. import translate as tr
 # --------------------------------------------------------------------------- #
 _INT = re.compile(r"\s*([+-]?)\s*(\d+)\s*")
 
+# Arguments that are approximate (DOUBLE) in MySQL whatever DuckDB makes of them: text,
+# 1e3-style literals and functions that return DOUBLE. MySQL rounds those with rint():
+# half to even on the binary value, so ROUND(2.5e0) = 2 and ROUND('12.345', 2) = 12.34.
+# (CSV decimal columns stay exact here, as DECIMAL columns are in a real MySQL table.)
+_STR_LIT = re.compile(r"\s*[Ee]?(?:'(?:[^'\\]|''|\\.)*'|\"(?:[^\"\\]|\"\"|\\.)*\")\s*", re.S)
+_E_LIT = re.compile(r"\s*[+-]?(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+\s*")
+_CALL = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\(")
+_APPROX_FUNCS = {
+    "SQRT", "POW", "POWER", "EXP", "LN", "LOG", "LOG2", "LOG10", "RAND", "RANDOM", "PI",
+    "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "DEGREES", "RADIANS",
+    "STD", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
+}
+
+
+def _whole_call(text: str, open_at: int) -> bool:
+    """True when the parenthesis at open_at closes at the very end of text."""
+    depth, quote, i = 0, None, open_at
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return not text[i + 1:].strip()
+        i += 1
+    return False
+
+
+def _approximate(text: str) -> bool:
+    if _STR_LIT.fullmatch(text) or _E_LIT.fullmatch(text):
+        return True
+    m = _CALL.match(text)
+    return bool(m and m.group(1).split(".")[-1].upper() in _APPROX_FUNCS
+                and _whole_call(text, m.end() - 1))
+
 
 def _h_round(args: list[tr.Arg]):
     """ROUND(x, d) with a literal d -> DECIMAL with d places.
@@ -31,6 +72,13 @@ def _h_round(args: list[tr.Arg]):
             return (f"system.main.round(CAST(({args[0].text}) AS DOUBLE), "
                     f"CAST(({args[1].text}) AS INTEGER))")
         places = int(m.group(2)) * (-1 if m.group(1) == "-" else 1)
+    if _approximate(args[0].text):      # MySQL: DOUBLE result, rint() = half to even
+        scale = f"1e{places}"
+        value = f"CAST(({args[0].text}) AS DOUBLE)"
+        if _STR_LIT.fullmatch(args[0].text):    # text -> its leading number, else 0 ('abc' -> 0)
+            value = (f"COALESCE(TRY_CAST(regexp_extract(({args[0].text}), "
+                     r"'^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?') AS DOUBLE), 0)")
+        return f"(system.main.round_even({value} * {scale}, 0) / {scale})"
     places = max(-20, min(places, 12))
     return (f"CAST(system.main.round(CAST(({args[0].text}) AS DECIMAL(38, 12)), {places}) "
             f"AS DECIMAL(38, {max(places, 0)}))")

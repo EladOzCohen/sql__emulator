@@ -46,7 +46,7 @@ def rule_guards(q: QA) -> None:
     q.expect("SELECT COUNT(*) FROM transactions WHERE created_at BETWEEN '2024-01-01' AND '2024-01-31'", [(1,)])
     q.expect("SELECT COUNT(*) FROM users WHERE signup_date >= '2024-01-15 00:00:00'", [(6,)])
     q.expect("SELECT ROUND(2.5), ROUND(-2.5), ROUND(5/8, 2), ROUND(NULL, 2), ROUND(1234.567, -2), ROUND('12.345', 2)",
-             [(3, -3, 0.63, None, 1200, 12.35)])
+             [(3, -3, 0.63, None, 1200, 12.34)])   # text is a DOUBLE: rint() (checked on MySQL 8.0.46)
     q.expect("SELECT ROUND(amount, -2) b, COUNT(*) FROM transactions WHERE amount >= 75 GROUP BY ROUND(amount, -2) "
              "ORDER BY b", [(100, 4), (200, 1), (300, 1)])
     q.expect("SELECT user_id, ROUND(AVG(amount), 2) FROM transactions GROUP BY user_id "
