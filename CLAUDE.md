@@ -275,3 +275,21 @@ Gotchas: a TEMP macro named like a builtin shadows it; inside macros call the
 real one as `system.main.<fn>()`, and never rely on DuckDB builtins that call
 another shadowed builtin (`round_even` calls `round`). Run suites with a
 timeout: a recursive macro hangs DuckDB instead of failing.
+
+## Next step: verify MySQL mode against a real MySQL 8
+
+Planned for a computer where MySQL Server 8 can be installed. So far every expected
+value came from SQLite or from knowledge of MySQL 8, never from a real server.
+
+1. `git pull`, then `python tests/run_all.py` to get a baseline.
+2. A Python driver is needed for QA only (`pymysql` or `mysql-connector-python`; check what
+   is installed, ask the user before installing). The app itself keeps zero dependencies.
+3. Add a real-server mode to `tests/mysql_qa/harness.py`: load `TABLES` into a scratch
+   database and run every check on both engines. This validates the hand-written
+   expectations, every `expect_error` (does MySQL really reject it?) and every
+   `expect_ok`. Do the same for the manual cases in `tests/compat/cases/`.
+4. Then generate many more analyst queries and compare the two engines directly.
+5. Fix what differs, starting with silently wrong values, then false rejections.
+6. Ask the user whether the IDE should also be able to run on the real server.
+
+Use only synthetic or sample data for this: no data received from third parties.
