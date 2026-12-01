@@ -11,7 +11,7 @@ from typing import Any, Sequence
 # --------------------------------------------------------------------------- #
 #  SQL statement splitting
 # --------------------------------------------------------------------------- #
-def iter_statements(sql: str):
+def iter_statements(sql: str, dialect: str = "standard"):
     """Yield `(text, start, end)` for each top-level statement.
 
     `text` is the stripped statement; `start`/`end` are character offsets into
@@ -23,6 +23,8 @@ def iter_statements(sql: str):
     i = 0
     n = len(sql)
     quote: str | None = None          # current string/identifier delimiter
+    backslash = dialect in ("mysql", "bigquery")    # 'it\'s' and # comments
+    has_code = False                  # a piece holding only comments is not a statement
     in_line_comment = False
     in_block_comment = False
     buf_start: int | None = None      # index where the current statement began
@@ -49,6 +51,9 @@ def iter_statements(sql: str):
             i += 1
             continue
         if quote:
+            if backslash and ch == "\\" and quote != "`":
+                i += 2
+                continue
             if ch == quote and nxt == quote:   # doubled-quote escape
                 i += 2
                 continue
@@ -58,50 +63,57 @@ def iter_statements(sql: str):
             continue
 
         # not inside quote/comment
-        if ch == "-" and nxt == "-":
+        dashes = ch == "-" and nxt == "-" and (
+            dialect != "mysql" or i + 2 >= n or sql[i + 2].isspace())
+        if dashes or (ch == "#" and backslash):
             begin(i)
             in_line_comment = True
             i += 1
             continue
         if ch == "/" and nxt == "*":
             begin(i)
+            if dialect == "mysql" and sql.startswith("/*!", i):
+                has_code = True
             in_block_comment = True
             i += 2
             continue
         if ch in ("'", '"', "`"):
             begin(i)
+            has_code = True
             quote = ch
             i += 1
             continue
         if ch == ";":
             if buf_start is not None:
                 text = sql[buf_start:i].strip()
-                if text:
+                if text and has_code:
                     yield (text, buf_start, i)
                 buf_start = None
+                has_code = False
             i += 1
             continue
         if not ch.isspace():
             begin(i)
+            has_code = True
         i += 1
 
     if buf_start is not None:
         text = sql[buf_start:n].strip()
-        if text:
+        if text and has_code:
             yield (text, buf_start, n)
 
 
-def split_statements(sql: str) -> list[str]:
+def split_statements(sql: str, dialect: str = "standard") -> list[str]:
     """Split a SQL script into individual statements on top-level ';'."""
-    return [text for text, _start, _end in iter_statements(sql)]
+    return [text for text, _start, _end in iter_statements(sql, dialect)]
 
 
-def statement_at(sql: str, pos: int) -> str | None:
+def statement_at(sql: str, pos: int, dialect: str = "standard") -> str | None:
     """Return the statement the cursor at `pos` is in.
 
     Falls back to the last statement starting before `pos`, then the first.
     """
-    spans = list(iter_statements(sql))
+    spans = list(iter_statements(sql, dialect))
     if not spans:
         return None
     chosen: str | None = None

@@ -58,7 +58,7 @@ def run_once(con, sql_path: str, dialect: dialects.Dialect | None = None) -> Non
     with open(sql_path, "r", encoding="utf-8") as fh:
         sql = fh.read()
 
-    statements = render.split_statements(sql)
+    statements = render.split_statements(sql, dialect.key if dialect else "standard")
     if not statements:
         print("\n  (query.sql is empty — write some SQL and save)")
         return

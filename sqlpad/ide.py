@@ -399,7 +399,7 @@ class IdeWindow(QMainWindow):
         if selected.strip():
             # QPlainTextEdit uses U+2029 as the newline in selected text
             return selected.replace("\u2029", "\n")
-        return render.statement_at(self.editor.toPlainText(), cursor.position()) or ""
+        return render.statement_at(self.editor.toPlainText(), cursor.position(), self.dialect.key) or ""
 
     def run_current(self) -> None:
         self._execute(self._current_sql())
@@ -414,7 +414,7 @@ class IdeWindow(QMainWindow):
             body = f"{self.dialect.title} runs as written: no translation."
         else:
             parts = []
-            for stmt in render.split_statements(sql):
+            for stmt in render.split_statements(sql, self.dialect.key):
                 try:
                     out = self.dialect.translate(stmt)
                 except Exception as exc:  # noqa: BLE001
@@ -433,7 +433,7 @@ class IdeWindow(QMainWindow):
         box.exec_()
 
     def _execute(self, sql: str) -> None:
-        statements = render.split_statements(sql)
+        statements = render.split_statements(sql, self.dialect.key)
         if not statements:
             self.set_status("nothing to run")
             return

@@ -28,7 +28,9 @@ class Dialect:
     session: list[str] = field(default_factory=list)     # SET ... statements
     translate: Callable[[str], str] | None = None        # SQL text -> DuckDB SQL
     register: Callable[[object], None] | None = None     # add Python functions
+    lint: Callable[[object, str], "str | None"] | None = None   # why the source engine rejects it
     cheatsheet: str = ""
+    explain_error: Callable[[str], str] | None = None    # add what the engine error means here
 
     def apply(self, con) -> None:
         """Configure a fresh connection for this dialect (session-only)."""
@@ -75,6 +77,8 @@ _MYSQL = Dialect(
     scratch="query_mysql.sql",
     session=_mysql.SESSION,
     translate=_mysql.build_translator(),
+    lint=_mysql.lint.check,
+    explain_error=_mysql.lint.explain_error,
     register=_mysql.register,
     prelude=_mysql.prelude(),
     cheatsheet=(

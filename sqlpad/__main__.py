@@ -115,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "run":
             con = core.connect(args.db, dialect=dial)
             try:
-                for stmt in render.split_statements(args.sql):
+                for stmt in render.split_statements(args.sql, dial.key):
                     res = core.run_statement(con, stmt, dial)
                     if not res.ok:
                         print(f"Error: {res.error}", file=sys.stderr)

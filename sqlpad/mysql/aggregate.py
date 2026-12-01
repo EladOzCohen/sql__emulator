@@ -504,7 +504,9 @@ def rule_rollup(toks: list[Tok]) -> list[Tok]:
         keys = []
         for e in resolved:
             keys.append(f"GROUPING({e}), {e} NULLS FIRST")
-        order = [] if has_order else _plain(" ORDER BY " + ", ".join(keys) + " ")
+        in_set_operation = p < len(toks) and toks[p].is_word("UNION", "INTERSECT", "EXCEPT")
+        order = ([] if has_order or in_set_operation
+                 else _plain(" ORDER BY " + ", ".join(keys) + " "))
         group = _plain("GROUP BY ROLLUP(" + ", ".join(resolved) + ")")
         pos = p if not has_order else r + 1
         toks = toks[:g] + group + toks[r + 1:pos] + order + toks[pos:]

@@ -24,11 +24,12 @@ from ..translate import Translator
 # MySQL defaults that DuckDB exposes as settings
 SESSION = [
     "SET default_collation = 'nocase'",             # case-insensitive text comparison
+    "SET old_implicit_casting = true",              # date >= 'text', 1 = '1'
     "SET ieee_floating_point_ops = false",          # 1/0 -> NULL (not inf)
     "SET default_null_order = 'nulls_first_on_asc_last_on_desc'",   # NULL sorts lowest
 ]
 
-_MODULE_NAMES = ("temporal", "strings", "numeric", "control", "aggregate", "admin")
+_MODULE_NAMES = ("temporal", "strings", "numeric", "control", "aggregate", "admin", "ddl")
 
 
 def _load(name: str):
@@ -40,16 +41,20 @@ def _load(name: str):
         return None
 
 
-from . import names, rules  # noqa: E402  (plain modules, no dependencies on the others)
+from . import clauses, lint, names, rules, semantics  # noqa: E402  (plain modules, no dependencies on the others)
 
 MODULES = tuple(m for m in (_load(n) for n in _MODULE_NAMES) if m is not None)
 
 
 def build_translator() -> Translator:
-    t = Translator(backslash_escapes=True, hash_comments=True)
+    t = Translator(backslash_escapes=True, hash_comments=True, mysql_comments=True)
     t.name_rules.extend(names.NAME_RULES)   # first: they look at the user's own words
+    t.pre_rules.extend(clauses.PRE_RULES)
     t.pre_rules.extend(rules.PRE_RULES)
     t.post_rules.extend(rules.POST_RULES)
+    t.add_handlers(semantics.HANDLERS)
+    t.pre_rules.extend(semantics.PRE_RULES)
+    t.post_rules.extend(semantics.POST_RULES)
     for m in MODULES:
         t.add_handlers(m.HANDLERS)
         t.pre_rules.extend(m.PRE_RULES)

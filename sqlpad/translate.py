@@ -31,6 +31,11 @@ _BACKSLASH = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "b": "\b", "Z": "\x1a"
               "\\": "\\", "'": "'", '"': '"', "`": "`", "%": "\\%", "_": "\\_"}
 
 
+class UnsupportedSQL(Exception):
+    """The statement must NOT run: it is invalid in the source dialect, or SQLPad
+    cannot reproduce what it would do there. The message is shown to the user."""
+
+
 @dataclass
 class Tok:
     kind: str
@@ -111,7 +116,8 @@ _BQ_PREFIX = re.compile(r"(?i)(rb|br|r|b)(?=['\"])")
 
 
 def tokenize(sql: str, *, backslash_escapes: bool = True,
-             hash_comments: bool = True, bq_strings: bool = False) -> list[Tok]:
+             hash_comments: bool = True, bq_strings: bool = False,
+             mysql_comments: bool = False) -> list[Tok]:
     """Split SQL into tokens. `bq_strings` adds BigQuery's r'..', b'..' and triple quotes."""
     toks: list[Tok] = []
     i, n = 0, len(sql)
@@ -137,7 +143,8 @@ def tokenize(sql: str, *, backslash_escapes: bool = True,
                 j += 1
             toks.append(Tok(WS, sql[i:j]))
             i = j
-        elif ch == "-" and sql.startswith("--", i):
+        elif (ch == "-" and sql.startswith("--", i)
+              and not (mysql_comments and i + 2 < n and not sql[i + 2].isspace())):
             j = sql.find("\n", i)
             j = n if j < 0 else j
             toks.append(Tok(COMMENT, sql[i:j]))
@@ -150,7 +157,14 @@ def tokenize(sql: str, *, backslash_escapes: bool = True,
         elif ch == "/" and sql.startswith("/*", i):
             j = sql.find("*/", i + 2)
             j = n if j < 0 else j + 2
-            toks.append(Tok(COMMENT, sql[i:j]))
+            if mysql_comments and sql.startswith("/*!", i):     # MySQL runs the inside
+                inner = re.sub(r"^\d{5,6}", "", sql[i + 3:j - 2])
+                toks.append(Tok(WS, " "))
+                toks.extend(tokenize(inner, backslash_escapes=backslash_escapes,
+                                     hash_comments=hash_comments, mysql_comments=True))
+                toks.append(Tok(WS, " "))
+            else:
+                toks.append(Tok(COMMENT, sql[i:j]))
             i = j
         elif ch == "'":
             if bq_strings and sql.startswith("'''", i):
@@ -470,6 +484,8 @@ def rewrite_calls(toks: list[Tok], handlers: dict[str, Handler]) -> list[Tok]:
                     args = [Arg(rewrite_calls(a, handlers)) for a in raw_args]
                     try:
                         replacement = handlers[t.upper](args)
+                    except UnsupportedSQL:
+                        raise
                     except Exception:  # noqa: BLE001 - a handler bug must not hide the query
                         replacement = None
                     if replacement is None:
@@ -628,7 +644,9 @@ class Translator:
     """Applies rules and call handlers to one SQL statement."""
 
     def __init__(self, *, backslash_escapes: bool, hash_comments: bool = True,
-                 unnamed_style: str | None = "expression", bq_strings: bool = False):
+                 unnamed_style: str | None = "expression", bq_strings: bool = False,
+                 mysql_comments: bool = False):
+        self.mysql_comments = mysql_comments
         self.backslash_escapes = backslash_escapes
         self.hash_comments = hash_comments
         self.unnamed_style = unnamed_style        # "expression" | "fN" | None
@@ -644,7 +662,8 @@ class Translator:
 
     def __call__(self, sql: str) -> str:
         raw = tokenize(sql, backslash_escapes=self.backslash_escapes,
-                       hash_comments=self.hash_comments, bq_strings=self.bq_strings)
+                       hash_comments=self.hash_comments, bq_strings=self.bq_strings,
+                       mysql_comments=self.mysql_comments)
         before = normalize_literals(raw)
         for rule in self.name_rules:
             before = rule(before)

@@ -9,6 +9,7 @@ from typing import Any
 
 import duckdb
 
+from .translate import UnsupportedSQL
 from . import catalog
 
 
@@ -69,20 +70,32 @@ def run_statement(
     """Execute a single SQL statement and capture columns/rows/timing/error.
 
     With a `dialect`, the statement is first translated to DuckDB SQL. If the
-    translator itself fails, the original statement is run unchanged.
+    translator rejects it or fails, nothing is run: running the untranslated text
+    could silently do something else (or, for a DELETE, destroy data).
     """
     sql = statement
     if dialect is not None and dialect.translate is not None:
         try:
             sql = dialect.translate(statement)
-        except Exception:  # noqa: BLE001 - never let a translator bug hide the query
-            sql = statement
+        except UnsupportedSQL as exc:
+            return Result(statement, None, [], 0.0, error=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            return Result(statement, None, [], 0.0, error=(
+                "SQLPad internal translation bug - this is NOT necessarily an error in your SQL "
+                f"({type(exc).__name__}: {exc})"))
     translated = sql if sql != statement else None
+    if dialect is not None and dialect.lint is not None:
+        try:
+            problem = dialect.lint(con, statement)
+        except Exception:  # noqa: BLE001 - an extra check must never block a query
+            problem = None
+        if problem:
+            return Result(statement, None, [], 0.0, error=problem)
     start = time.perf_counter()
     try:
         cur = con.execute(sql)
         elapsed = (time.perf_counter() - start) * 1000.0
-        if cur.description:
+        if cur is not None and cur.description:     # None: nothing but comments
             columns = [d[0] for d in cur.description]
             rows = cur.fetchall()
             if columns == ["Success"] and not rows:
@@ -92,7 +105,10 @@ def run_statement(
         return Result(statement, None, [], elapsed, translated=translated)
     except Exception as exc:  # noqa: BLE001 - surface any engine error to the user
         elapsed = (time.perf_counter() - start) * 1000.0
-        return Result(statement, None, [], elapsed, error=str(exc), translated=translated)
+        error = str(exc)
+        if dialect is not None and dialect.explain_error is not None:
+            error = dialect.explain_error(error)
+        return Result(statement, None, [], elapsed, error=error, translated=translated)
 
 
 def import_csv(

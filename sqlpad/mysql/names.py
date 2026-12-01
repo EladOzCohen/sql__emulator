@@ -12,6 +12,7 @@ does in MySQL.
 from __future__ import annotations
 
 from .. import translate as tr
+from . import strict
 
 # never a keyword in MySQL syntax: an identifier wherever it is not a call name(...)
 _ALWAYS = frozenset("""
@@ -113,10 +114,46 @@ def quote_names(toks: list[tr.Tok]) -> list[tr.Tok]:
     return out
 
 
+def minus_minus(toks: list[tr.Tok]) -> list[tr.Tok]:
+    """MySQL `1--1` is 1 - (-1); DuckDB would read `--1` as a comment."""
+    out = list(toks)
+    for i in range(1, len(out)):
+        if out[i].is_punct("-") and out[i - 1].kind == tr.PUNCT and out[i - 1].text.strip() == "-":
+            out[i] = tr.Tok(tr.PUNCT, " -")
+    return out
+
+
+# words after which a quoted text is a value, never an alias
+_BEFORE_LITERAL = _WANTS_OPERAND | frozenset("""
+DATE TIME TIMESTAMP ESCAPE COMMENT DEFAULT BINARY CHARSET CHARACTER ENGINE COLLATE N X B
+""".split())
+
+
+def string_aliases(toks: list[tr.Tok]) -> list[tr.Tok]:
+    """`COUNT(*) 'Total'` / `user_id "id"`: an alias written as a string, without AS."""
+    out = list(toks)
+    for i, t in enumerate(toks):
+        if t.kind != tr.STR or t.prefix or not t.value:
+            continue
+        p, n = tr.prev_sig(toks, i), tr.next_sig(toks, i)
+        nxt = toks[n] if n < len(toks) else None
+        if not (nxt is None or nxt.is_punct(",", ";", ")") or nxt.is_word("FROM")):
+            continue
+        if not _ends_operand(toks, p) or toks[p].kind == tr.STR:     # 'a' 'b' concatenates
+            continue
+        prev = toks[p]
+        if prev.kind == tr.WORD and (prev.upper in _BEFORE_LITERAL or prev.text.startswith("_")):
+            continue
+        if _in_interval(toks, i):
+            continue
+        out[i] = tr.Tok(tr.WORD, tr.quote_ident(t.value), t.value)
+    return out
+
+
 def hash_comments(toks: list[tr.Tok]) -> list[tr.Tok]:
     """`# comment` -> `/* comment */` (DuckDB does not know `#` comments)."""
     return [tr.Tok(tr.COMMENT, "/*" + t.text[1:].replace("*/", "* /") + " */")
             if t.kind == tr.COMMENT and t.text.startswith("#") else t for t in toks]
 
 
-NAME_RULES: list = [hash_comments, quote_names]
+NAME_RULES: list = [hash_comments, minus_minus, strict.check, string_aliases, quote_names]

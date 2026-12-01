@@ -59,7 +59,7 @@ def _print_result(res: core.Result, max_width: int) -> None:
 
 
 def _run_sql(con, sql: str, max_width: int, dialect=None) -> None:
-    for stmt in render.split_statements(sql):
+    for stmt in render.split_statements(sql, dialect.key if dialect else "standard"):
         res = core.run_statement(con, stmt, dialect)
         _print_result(res, max_width)
         if not res.ok:

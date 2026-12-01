@@ -12,7 +12,7 @@ How MySQL differs from DuckDB, and what is done about it:
 * `DIV` (integer division, truncating), infix `MOD`, bit-xor `^` (DuckDB's `^`
   is power) are token rewrites.
 * Math functions return NULL where MySQL does (SQRT(-1), LN(0), ACOS(2) ...).
-* ROUND rounds exact values half away from zero and DOUBLE values half to even.
+* ROUND: see semantics.py (half away from zero, DECIMAL result).
 """
 
 from __future__ import annotations
@@ -211,14 +211,6 @@ PRELUDE += [
     _m("pow", "(x, y) AS system.main.pow(_mn_n(x), _mn_n(y))"),
     _m("power", "(x, y) AS system.main.pow(_mn_n(x), _mn_n(y))"),
     _m("mod", "(a, b) AS _mn_n(a) % _mn_n(b)"),
-    # ROUND: DOUBLE -> half to even, exact values -> half away from zero (DuckDB's round)
-    _m("_mn_r1", "(x) AS CASE WHEN typeof(x) IN ('DOUBLE', 'FLOAT') "
-       "THEN cast_to_type(_mn_re(TRY_CAST(x AS DOUBLE), 0), system.main.round(x)) "
-       "ELSE system.main.round(x) END"),
-    _m("_mn_r2", "(x, d) AS CASE WHEN typeof(x) IN ('DOUBLE', 'FLOAT') "
-       "THEN cast_to_type(_mn_re(TRY_CAST(x AS DOUBLE), d), system.main.round(x, d)) "
-       "ELSE system.main.round(x, d) END"),
-    _m("round", "(x) AS _mn_r1(x)", "(x, d) AS _mn_r2(x, d)"),
     # TRUNCATE: cut (not round) at d places; the result keeps the argument's type
     _m("truncate", "(x, d) AS cast_to_type(_mn_trunc(CAST(x AS VARCHAR), CAST(d AS BIGINT)), x)"),
     _m("conv", "(n, f, t) AS _mn_conv(CAST(n AS VARCHAR), CAST(f AS BIGINT), CAST(t AS BIGINT))"),
