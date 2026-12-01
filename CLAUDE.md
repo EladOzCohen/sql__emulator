@@ -1,284 +1,349 @@
 # CLAUDE.md — SQLPad project notes
 
-Context for continuing work on this project. Read this first.
+Context for continuing work on this project. **Read this whole file first.** It is the
+only memory that travels between computers (personal Claude memory, user skills and
+conversations do not). Last full update: 2026-12-01.
 
-**On a new computer:** do "Setting up a computer" below, then see the last section
-("Next step: verify MySQL mode against a real MySQL 8").
+**Starting on a new computer:** (1) "Setting up a computer", (2) "Current state",
+(3) "Next step: verify MySQL mode against a real MySQL 8".
 
 ## Setting up a computer
 
-Verified versions: Python 3.13 (Anaconda) and **DuckDB 1.5.5**. Keep that DuckDB
-version: the dialect layer relies on its behaviour (macro overload resolution,
-`old_implicit_casting`). Also used: `PyQt5` (IDE), `prompt_toolkit`, `pygments`,
-`pandas`, `openpyxl`. Check what is installed first and ask before installing, e.g.
-`<python> -m pip install duckdb==1.5.5`. Then run `<python> tests/run_all.py`: the
-expected end is `ALL OK` (some suites list known failures).
+- Verified versions: Python 3.13 (Anaconda) and **DuckDB 1.5.5**. Keep that DuckDB
+  version: the dialect layer relies on its behaviour (macro overload resolution,
+  `old_implicit_casting`, `cast_to_type`).
+- Also used: `PyQt5` (IDE), `prompt_toolkit`, `pygments`, `pandas`, `openpyxl`;
+  tests use stdlib `sqlite3`. `duckdb` may not be preinstalled.
+- Check what is installed first and ask before installing, e.g.
+  `<python> -m pip install duckdb==1.5.5`.
+- Python may not be on PATH. Typical location:
+  `%USERPROFILE%\AppData\Local\anaconda3\python.exe` or `%USERPROFILE%\anaconda3\python.exe`.
+- Then run `<python> tests/run_all.py` (a few minutes). Expected end: `ALL OK`.
 
 ## What this is
 
-**SQLPad** (GitHub repo `EladOzCohen/sql__emulator`) is a local SQL-practice
-tool for a data analyst who, for security reasons, cannot install SQL programs
-on the work PC and dislikes querying through the DuckDB Python API (writing SQL
-inside Python strings). SQLPad lets the user write plain `.sql` and see
-formatted results, with no servers and no installs.
+**SQLPad** (GitHub repo `EladOzCohen/sql__emulator`) is a local SQL-practice tool: write
+plain SQL, see formatted results, no server needed.
 
-- **Engine:** DuckDB. The default database persists to `practice.duckdb`
-  (gitignored); folder-backed databases live in `databases/` (gitignored).
-- **Three interfaces:** a native PyQt5 IDE, a live `.sql` file watcher, and a
-  prompt_toolkit REPL.
-- **Databases:** every subfolder of `data/` is a database, every CSV in it a
-  table (MSSQL-style; see "Databases (catalog)" below). Current use: the user is
-  practising the O'Reilly *SQL Cookbook* (database `sql_cookbook_csv`).
-- **Dialects:** practice `standard` (DuckDB), `mysql`, or `bigquery` (GoogleSQL).
-- It is honest **local syntax practice**, NOT a real MySQL/BigQuery server.
+- **Engine:** DuckDB. The default database persists to `practice.duckdb` (gitignored);
+  folder-backed databases live in `databases/` (gitignored).
+- **Three interfaces:** native PyQt5 IDE, live `.sql` file watcher, prompt_toolkit REPL.
+- **Databases:** every subfolder of `data/` is a database, every CSV in it a table.
+- **Dialects:** `standard` (DuckDB), `mysql`, `bigquery` (GoogleSQL).
+- It is an **emulator**: SQL text is translated to DuckDB. NOT a real MySQL/BigQuery.
 
-## Environment & constraints (important)
+## Current state (2026-12-01)
 
-- Python is **Anaconda, NOT on PATH**: `%USERPROFILE%\AppData\Local\anaconda3\python.exe`
-  (Python 3.13). `python`/`py` fail in the shell — always use the full path.
-- Preinstalled and relied on: `duckdb` 1.5.5, `prompt_toolkit` 3.0.52, `pygments`,
-  `pandas` (+`openpyxl` for Excel import), `PyQt5` (the IDE), stdlib `sqlite3`.
-  **Do not add dependencies** that aren't already in Anaconda — the whole point
-  is zero installs. No network either.
-- Platform: Windows 11. Shell for the user is PowerShell; `.bat` launchers wrap
-  the Anaconda python path defensively.
+**The user's priority is MySQL mode, and they must be able to trust it.** They practise
+data-analyst SQL: KPIs, ratios and conversion rates, window functions, JOINs, CTEs,
+dates. In their words: if there is an ERROR it has to be a real error, not a bug in
+the tool; wrong numbers are even worse.
 
-## Git
+`python tests/run_all.py` result (also verified on a fresh clone, same computer):
 
-- This folder has its **own repo**: branch `main`, remote `origin` =
-  https://github.com/EladOzCohen/sql__emulator.git.
-- ⚠️ This folder also sits inside a messy home-dir git repo rooted at
-  the user home directory. **Always commit to the sqlpad repo, never the home one.**
-- Commit and push when the user asks (they use GitHub to move between computers, so
-  `git pull` when starting and offer to push when finishing). `git log` is the history.
-- Never commit the user's own data: a new `data/<folder>/` may hold private files.
+| Suite | Result |
+|---|---|
+| `compat/regressions.py` | all OK |
+| `compat/differential.py` (values on aggregate/window arguments, every macro) | wrong=0 errors=0 |
+| MySQL manual examples | 518: 477 pass, 0 fail, 41 documented skips |
+| `mysql_qa/test_adversarial.py` | 145 checks, 7 known failures |
+| `mysql_qa/test_analytics.py` | 311 checks, 1 known failure |
+| `mysql_qa/test_ddl.py` | 407, 0 |
+| `mysql_qa/test_functions.py` | 578, 0 |
+| `mysql_qa/test_names.py` | 801, 0 |
+| `mysql_qa/test_smoke.py` | 21, 0 |
+| `mysql_qa/test_syntax.py` | 588 checks, 42 known failures |
+| BigQuery manual examples (not part of run_all) | 786: 620 pass, 6 fail, 2 errors, 158 skips |
 
-## How to run
+**No expected value was ever checked on a real MySQL server.** Ground truth was SQLite
+(relational queries), the examples in the MySQL manual, and knowledge of MySQL 8.
 
-```bash
-# via launchers (double-click on Windows):
-ide.bat          # native PyQt5 IDE (uses pythonw; optional arg: a dialect)
-watch.bat        # menu -> live .sql watcher
-repl.bat         # menu -> interactive REPL
-bigquery.bat     # watcher straight in BigQuery mode
+## Open problems
 
-# via CLI (use the full python path on this machine):
-python -m sqlpad [-d standard|mysql|bigquery] [--db FILE] <command>
-#   ide                   native PyQt5 IDE (editor + results grid)
-#   watch [file.sql]      live file runner (default; file defaults per dialect)
-#   repl                  interactive prompt
-#   import <file> <table> [--sheet N]   load a CSV or Excel (.xlsx) file
-#   run "<sql>"           run one query, print, exit
-#   tables                list tables in the active database
-#   databases             list databases + table counts
-#   sync                  load new/changed CSVs from data/
-#   reset <db> [-y]       rebuild a database from its CSVs (discards changes)
-```
+### MySQL: valid SQL that fails
+- `GROUP BY <primary key>` selecting the table's other columns (MySQL allows it, DuckDB
+  does not). 3 known test failures. The error carries a `[SQLPad note]`.
+- `@user` variables (`SET @x`, `@rn := @rn + 1`): rejected as "SQLPad limitation".
+- DDL/admin not translated: `ALTER VIEW`; `ALTER TABLE` with `AFTER`, `MODIFY`, `CHANGE`,
+  several actions in one statement, `ADD INDEX`; renaming a table that has an index;
+  `RENAME TABLE`; `DROP INDEX .. ON`; `EXPLAIN FORMAT=..`; `EXPLAIN <table>`;
+  `SHOW INDEX`. `CREATE DATABASE`, zero dates `0000-00-00`.
+- DML refused on purpose (clear error, nothing changed): multi-target DELETE/UPDATE,
+  WITH + DML, UPDATE IGNORE, ambiguous join matches, and other cases listed in `ddl.py`.
+- `SUM(is_flag * amount)` where the flag is a real BOOLEAN column (e.g. a CSV
+  true/false column): "No function matches *(.., BOOLEAN)".
+- CSV typing: an all-empty column loads as VARCHAR, so `SUM(col)` or
+  `1 - COALESCE(col, 0)` fails.
+- Edge cases: `date_col > 20240115`; `ROUND(1e27, 2)`; multiplying several
+  `ROUND(x, 12)` results overflows the DECIMAL scale.
+- Mixed types such as `IFNULL(text_col, 0)`; text in arithmetic (`'1' + 1`) and text
+  passed to ABS / FLOOR / CEIL / SIGN; `CAST .. AS YEAR`.
 
-`--db` or `$SQLPAD_DB` overrides the default database file. `$SQLPAD_DATA`
-overrides the `data/` folder (the generated `databases/` folder is its sibling) —
-used by tests to work in a temp workspace. `-d` aliases: `bq`, `duckdb`, `my`,
-`google`.
+### MySQL: differences in the result
+- `/` and `AVG` show full precision (MySQL shows 4 extra decimals). Use `ROUND`.
+- `CONCAT` of a DOUBLE column can show `20.0 usd` (CSV decimals load as DOUBLE).
+- TIME values are text. CTAS names an unaliased `COUNT(*)` column `count_star()`.
+- FOREIGN KEY is dropped, including `ON DELETE CASCADE`: later data silently differs.
+- UPDATE skips the case-insensitive unique check.
 
-## Architecture / file map
+### MySQL: invalid SQL that is still accepted (known)
+`COLUMNS(..)`, `POSITIONAL JOIN`, a bare `SELECT INTERVAL 1 DAY`, `LIMIT 10%`,
+`LIMIT 1 + 1`, `FROM (VALUES (1),(2)) v(n)`, a derived table with duplicate column names,
+`TRIM('a','b')`. There are surely others that no test has found.
 
-```
-sqlpad/
-  __main__.py   CLI dispatch; --dialect flag + interactive entry menu
-  core.py       connect()/connect_ex() (open default db + catalog.setup + dialect prelude),
-                run_statement -> Result (hides USE's bare "Success" column),
-                import_file (CSV+Excel into the ACTIVE db), list_tables
-  catalog.py    databases: folder->database mapping, ATTACH, CSV sync, reset,
-                active-db memory, describe_all() for the IDE tree
-  dialects.py   Dialect dataclass + registry (standard/mysql/bigquery), resolve()
-  render.py     iter_statements()/split_statements()/statement_at() (quote/comment-aware),
-                render_table() box output
-  watch.py      poll scratch file mtime (0.4s), re-run whole file, print results
-  repl.py       prompt_toolkit prompt, Enter submits on ';' , meta-commands
-  ide.py        PyQt5 IDE: editor + SqlHighlighter, results grid, database tree
-                (db -> tables -> columns; context menu), dialect combo, Sync,
-                open/save .sql, CSV export; Ctrl+Enter = run stmt-at-cursor/
-                selection, Ctrl+Shift+Enter = run all. Dark QSS incl. scrollbars.
-query.sql           standard scratch file   (all three start with `USE shop;`)
-query_mysql.sql     mysql scratch file
-query_bigquery.sql  bigquery scratch file
-data/<folder>/*.csv     each folder = a database (source of truth, committed)
-  data/shop/              customers.csv, orders.csv (JOIN/window practice)
-  data/sql_cookbook_csv/  the 21 tables of the SQL Cookbook (emp, dept, t1..t500, ...)
-databases/              GENERATED: one <db>.duckdb per folder + _state.json (gitignored)
-*.bat               Windows launchers
-```
+### Refused on purpose
+`date + 1` and `date - date`: MySQL runs them but returns date-as-number nonsense. The
+message says to use DATEDIFF / INTERVAL. `COUNT(DISTINCT x) OVER ()` is also refused.
 
-REPL meta-commands: `.help .databases .use .sync .reset .tables .schema .import
-.read .dialect .width .quit`. The prompt shows the active database: `[shop] sql> `.
-`.dialect [name]` shows the cheat-sheet or switches dialect on the fly
-(reconnects to clear the previous dialect's TEMP macros; the active database is
-restored from `_state.json`).
+### BigQuery (much less QA than MySQL)
+8 manual examples fail or error (some ARRAY_CONCAT_AGG ones vary in row order between
+runs): ARRAY_CONCAT_AGG order, `STRUCT<..>` typed struct, struct comparison with NULL,
+COLLATE, `LENGTH(bytes)`, TO_BASE64 with octal escapes. Also earlier noted:
+`UNNEST(..) AS x` alias binding, `FORMAT('%T')`, `CAST AS BYTES`.
+`audit_functions.py --dialect bigquery` lists 23 documented names that do not resolve
+(AGG, APPROX_TOP_*, several JSON_*_ARRAY, LAX_* ...). The BigQuery cheat-sheet text in
+`dialects.py` is outdated.
 
-## Databases (catalog) — design and rules
+`audit_functions.py --dialect mysql` lists JSON_ARRAYAGG, JSON_OBJECTAGG, LOAD_FILE,
+MATCH as missing; the first two are rewritten by a rule in `mysql/aggregate.py`, which
+the audit cannot see.
 
-User request: group tables into "databases" like MSSQL, selectable on the left
-of the IDE; adding a database = making a subfolder of `data/` and dragging CSVs in.
+## History: what was reported and what was done
 
-- **Folder = database, CSV = table.** Names via `catalog.ident()`: non-`[A-Za-z0-9_]`
-  chars become `_`, leading digit gets `_`. Reserved/colliding names get `_2`.
-  Folders starting with `.` or `_` are ignored. Only `.csv`/`.tsv` are loaded
-  (Excel inside folders is not supported yet).
-- **One DuckDB file per database** (`databases/<name>.duckdb`), ATTACHed on every
-  connect. Chosen over schemas-in-one-file for real isolation, per-database reset
-  and no name collisions (the cookbook's `emp/dept/t1..` collide with old tables).
-  The default database is named after `practice.duckdb`'s stem: `practice`.
-- **Strict like MSSQL:** unqualified names resolve only in the active database
-  (`USE name;` or tree double-click). `db.table` works across databases. No
-  fallback search across databases (user confirmed this model).
-- **Active database is remembered** in `databases/_state.json` (`active`), updated
-  by the IDE/REPL after every statement (so a typed `USE x;` counts). The watcher
-  does not persist it (scratch files start with an explicit `USE`).
-- **Sync rule:** a CSV is (re)loaded only if new or its (mtime_ns, size) differs
-  from `_state.json -> sources[db][file]`. Table existence is NOT checked, so a
-  table the user dropped is not resurrected and DML changes survive restarts.
-  If a database file is newly created, its old state entries are discarded.
-  Per-file load errors go into `SyncReport.errors`; they never block startup.
-- **Reset** (`catalog.reset`): switch to the default db (DuckDB cannot DETACH the
-  active database), DETACH, delete the `.duckdb`/`.wal`, clear its state, re-sync,
-  restore the active db. Destroys user changes -> IDE asks for confirmation,
-  CLI/REPL ask the user to type the database name (`-y` skips in the CLI).
-- User decisions: changes persist + Reset button (not "always pristine");
-  existing customers/orders moved to `data/shop/`.
-
-## Testing without touching the user's real data
-
-The IDE/CLI hold DuckDB file locks, so never test against the real
-`practice.duckdb` while the user may have the IDE open. Use a temp workspace:
-set `$SQLPAD_DATA` to a temp `data/` dir (copy CSVs in) and a temp `--db`/db path.
-GUI check without showing a window: `win.setAttribute(Qt.WA_DontShowOnScreen)`,
-`win.show()`, then `win.grab().save("x.png")` and Read the PNG.
-
-## Dialect system (the key design)
-
-Everything runs on DuckDB. A `Dialect` (in `dialects.py`) carries: `key`,
-`title`, REPL `prompt`, default `scratch` file, a `prelude` (list of statements),
-and a `cheatsheet`.
-
-- MySQL and BigQuery are translation layers (packages `sqlpad/mysql/`,
-  `sqlpad/bigquery/`): SQL text rewriting plus TEMP macros and Python UDFs. TEMP
-  objects are session-only, so they never pollute a database or another dialect.
-  Details, QA commands and traps: "Dialect fidelity work" below. MySQL has had deep
-  QA; BigQuery has had less.
-
-## Gotchas learned
-
-- **A loose file in `data/` is not a table** — only files inside a
-  `data/<folder>/` are auto-loaded; anything else must be `.import`ed (into the
-  active database). Common user confusion.
-- **Fresh clone / second PC:** `practice.duckdb` and `databases/` are gitignored
-  but the CSVs under `data/<folder>/` are committed, so the first start rebuilds
-  every database via `catalog.setup()`. This replaced the short-lived
-  `core.load_sample_data()` (commit `2a6cab3`, which imported loose `data/` files
-  and `seed_*.sql` into the default db); that mechanism and its seed files are gone.
-- Running on a second PC (user `elado`, Anaconda at `%USERPROFILE%\anaconda3`):
-  `duckdb` was not preinstalled there and had to be `pip install`ed.
-- DuckDB locks the db file: while the IDE is open, CLI commands on the same
-  `practice.duckdb` (or any attached `databases/*.duckdb`) fail with "being used
-  by another process".
-- DuckDB infers an all-NULL column from CSV as VARCHAR (e.g. `emp_commission.comm`).
-  No per-column type override exists yet (see backlog).
-- `USE x` returns a result with one `Success` column and no rows; `run_statement`
-  treats that as "no result set".
-- Import dispatches on extension (`core.import_file`): CSV/TSV → DuckDB
-  `read_csv_auto`; Excel `.xlsx/.xlsm/.xls/.xlsb` → pandas `read_excel` (lazy
-  import, offline, needs openpyxl which is installed) registered into DuckDB.
-  `--sheet` / 3rd `.import` arg picks the sheet (index or name).
-- Aggregate functions can't be macros (so COUNTIF stays `count_if`, etc.).
-- `UNNEST(list) AS n` binds a struct in DuckDB; use `AS t(n)`.
-- MySQL `DATE_FORMAT` minute token is `%i`; DuckDB `strftime` uses `%M`.
-- Git warns `LF will be replaced by CRLF` on commit — harmless (Windows autocrlf).
-
-## Status
-
-Done & tested: dialects, Excel import, IDE (committed), and the databases feature
-(catalog sync/attach/use/reset, IDE tree, REPL/CLI commands; verified on a temp
-workspace and on the real data: 21 cookbook tables + 2 shop tables load).
-Cleanup done with the user's approval: removed the redundant `data/emp.xlsx` and
-`data/seed_sqlcookbook.sql` (the cookbook CSVs replace them) and dropped the 8
-old duplicate tables from `practice.duckdb`, which is now an empty sandbox.
-`sql_cookbook_tables.zip` (untracked, repo root) is the user's original download
-of the cookbook CSVs; deliberately left alone and not committed.
-
-## Possible next steps (backlog, none committed to)
-
-- Per-folder type overrides (e.g. `data/<folder>/_types.json`) for all-NULL
-  columns that DuckDB guesses as VARCHAR.
-- Load `.xlsx` files placed inside a `data/<folder>/` (sheet per table?).
-- CLI `--use <db>` global option; watcher header showing the active database.
-- An `.export <query> <csv>` command in the REPL (the IDE already has Export CSV).
-- More BigQuery function macros where feasible (e.g. SAFE_DIVIDE variants done;
-  consider FORMAT, GENERATE_DATE_ARRAY).
-- Optional opt-in text rewriter for the parser-level BigQuery differences
-  (DATE_TRUNC keyword args, `* EXCEPT`). Deliberately NOT done — silent rewrites
-  are hard to debug and can teach wrong habits. Only add if the user asks.
-- An "m/-mysql compatibility shim" was floated earlier and also deferred.
-
-## Working with this user
-
-See personal memory for standing preferences (Hebrew replies, ask-don't-guess,
-step-by-step). Replies to the user are in Hebrew.
-
-## Dialect fidelity work (in progress)
-
-Goal: SQL written in MySQL / BigQuery syntax must run and return what the real
-engine returns. Architecture: `sqlpad/translate.py` (tokenizer + call handlers +
-rules; unaliased columns keep MySQL's expression text or BigQuery's `f0_`),
-`sqlpad/mysql/` and `sqlpad/bigquery/` packages (one module per area: temporal,
-strings, numeric/mathconv, control, aggregate, arrays, admin). Dialect objects
-now carry `session` settings, `translate`, `register` (Python UDFs) and `prelude`.
-`core.run_statement(con, sql, dialect)` translates first; errors show the
-translated SQL ("ran as (DuckDB)"); IDE button "⇄ SQL" shows it without running.
-
-QA: `python tests/compat/run_compat.py --dialect mysql|bigquery [--file X] [-v]`
-runs examples taken from the official manuals (`tests/compat/cases/*.json`)
-and `tests/compat/audit_functions.py`
-lists documented functions that do not exist. Principled skips live in
-`tests/compat/known_skips*.json` (each needs a reason).
-
-**Run `python tests/run_all.py` after any change** (all suites, each with a timeout).
-Status (MySQL): manual examples 477 pass / 41 documented skips; analyst suites in
-`tests/mysql_qa/` compare values with SQLite or MySQL 8 behaviour. Known open items are
-listed in `KNOWN` in run_all.py and in the MySQL cheat-sheet (dialects.py).
-MySQL layout beyond the function modules: `names.py` (DuckDB-reserved words used as
-names, comments, string aliases), `strict.py` (reject what MySQL rejects), `lint.py`
-(checks needing the schema: lateral aliases, date arithmetic; error notes),
-`semantics.py` (ROUND, CAST, GREATEST, text branches, boolean arithmetic),
-`clauses.py` (joins, hints, locks), `ddl.py` (CREATE TABLE and DML).
-A rule raises `translate.UnsupportedSQL` to block a statement; any translator exception
-also blocks it (never run untranslated SQL: a multi-table DELETE once emptied a table).
-New rejection rules must be narrow and tested both ways: a false rejection is the
-worst outcome for the user. Compare values in tests, not just success.
-BigQuery: 619 of 786 manual examples pass, 158 skipped with reasons (many only differ in how bytes/structs/DATETIME are displayed), 9 still fail (UNNEST as a column alias, FORMAT('%T'), octal escapes in b'..', COLLATE). Never define macros named like operators or core aggregates/window functions (they break SUM(x)+1 and windows); tests/compat/regressions.py guards this.
-**Never give a macro typed overloads** (`(x VARCHAR) AS .., (x) AS ..`): with an
-aggregate/window argument DuckDB picks the wrong one and returns silently wrong
-numbers (`SUM(x)/2` gave 0.5, `ABS(SUM(x))` gave 1). Dispatch with `typeof()` +
-`cast_to_type()` in one body. After touching any macro run
-`python tests/compat/differential.py` (compares values, not just success).
-Gotchas: a TEMP macro named like a builtin shadows it; inside macros call the
-real one as `system.main.<fn>()`, and never rely on DuckDB builtins that call
-another shadowed builtin (`round_even` calls `round`). Run suites with a
-timeout: a recursive macro hangs DuckDB instead of failing.
+1. **2026-11 — user reports:** `SELECT DATE_SUB('2024-05-30', INTERVAL 10 DAY)` fails;
+   Tab on selected lines deleted them; no text zoom. Asked for serious syntax QA.
+   Done: MySQL and BigQuery rebuilt as translation layers; QA against manual examples;
+   Tab indents; zoom (A−/A+, Ctrl+wheel, remembered); "SQL" button shows the
+   translation. Earlier idea "macros only, never rewrite SQL" was replaced by this.
+2. **User reports a wrong KPI:** `COUNT(DISTINCT a) / COUNT(DISTINCT b)` returned
+   `1.0000` instead of `0.3873`. Cause: DuckDB picks the wrong overload of a *typed*
+   macro for aggregate/window arguments: `SUM(x)/2` gave 0.5, `ABS(SUM(x))` gave 1,
+   silently. All typed overloads removed; `differential.py` added. It slipped through
+   because the regression test checked only that queries ran, not their values.
+3. **User asks for very deep MySQL QA.** Four QA subagents plus one for DDL/DML found:
+   - silently wrong: `ROUND(5/8, 2)` = 0.62 (introduced by fix 2); GREATEST/LEAST
+     with NULL; date column vs datetime text; CAST to DECIMAL / CHAR(n); `1--1`;
+     `DELETE .. USING .. JOIN` emptied the whole table.
+   - false errors: ~87 words usable as names in MySQL but not DuckDB; aliases without
+     `AS`; `#` comments; scripts split wrongly; date vs `DATE_FORMAT()`; funnel flags
+     `MAX(a = 'x')` in arithmetic; CONVERT, UNSIGNED, JOIN without ON, hints, DDL/DML.
+   - accepted invalid: QUALIFY, DATE_TRUNC, MEDIAN, FULL JOIN, `::`, trailing commas,
+     a SELECT alias in WHERE, DuckDB-only functions.
+   All fixed except what "Open problems" lists. The last round of fixes was verified
+   by the suites but not attacked again by an independent QA round.
 
 ## Next step: verify MySQL mode against a real MySQL 8
 
-Planned for a computer where MySQL Server 8 can be installed. So far every expected
-value came from SQLite or from knowledge of MySQL 8, never from a real server.
+Do this on a computer where MySQL Server 8 can be installed (ask the user which version
+they target).
 
 1. `git pull`, then `python tests/run_all.py` to get a baseline.
 2. A Python driver is needed for QA only (`pymysql` or `mysql-connector-python`; check what
-   is installed, ask the user before installing). The app itself keeps zero dependencies.
+   is installed, ask before installing). The app itself keeps zero dependencies.
 3. Add a real-server mode to `tests/mysql_qa/harness.py`: load `TABLES` into a scratch
    database and run every check on both engines. This validates the hand-written
    expectations, every `expect_error` (does MySQL really reject it?) and every
    `expect_ok`. Do the same for the manual cases in `tests/compat/cases/`.
+   Where the real server disagrees with a test, the server wins: fix the test.
+   Also re-examine the deliberate refusals and the strict rules against the server.
 4. Then generate many more analyst queries and compare the two engines directly.
 5. Fix what differs, starting with silently wrong values, then false rejections.
-6. Ask the user whether the IDE should also be able to run on the real server.
+6. Ask the user whether the IDE should also be able to run on the real server (that is
+   the only way to get real MySQL behaviour; an emulator cannot reach 100%).
 
 Use only synthetic or sample data for this: no data received from third parties.
+
+## Dialect layer (how MySQL / BigQuery work)
+
+`dialects.py` defines `Dialect`: `key`, `title`, `prompt`, `scratch`, `session` (SET
+statements), `prelude` (TEMP macros), `register` (Python UDFs), `translate`, `lint`,
+`explain_error`, `cheatsheet`. TEMP objects are session-only.
+
+`core.run_statement(con, sql, dialect)`: translate → lint → execute. Errors show the
+translated SQL ("ran as (DuckDB)"). **If the translator raises, nothing runs**: running
+untranslated SQL once emptied a table. A rule raises `translate.UnsupportedSQL` to block
+a statement with a message.
+
+`translate.py`: tokenizer, `rewrite_calls` (function handlers), navigation helpers,
+`keep_column_names`, `Translator`. Pipeline order: `name_rules` (must keep the token
+count) → `pre_rules` → call handlers → `post_rules` → column naming.
+
+MySQL session settings: `default_collation='nocase'`, `old_implicit_casting=true`,
+`ieee_floating_point_ops=false` (1/0 is NULL), NULLs sort lowest.
+
+| `sqlpad/mysql/` | Role |
+|---|---|
+| `names.py` | name rules: `#` comments, `1--1`, strict check, string aliases, quoting of names DuckDB reserves and of any bare alias in a SELECT list |
+| `strict.py` | rejects what MySQL rejects ("Not valid in MySQL 8: ..."), with the MySQL alternative |
+| `functions.py` | MySQL built-in function list (strict.py rejects other DuckDB functions) |
+| `lint.py` | needs the schema: lateral aliases, date arithmetic; `[SQLPad note]` on engine errors |
+| `semantics.py` | ROUND, CAST/CONVERT, GREATEST/LEAST, text branches, conditions as 1/0, datetime literals |
+| `clauses.py` | joins, hints, modifiers, locks, VALUES ROW, user-variable rejection |
+| `ddl.py` | CREATE TABLE as in MySQL scripts, INSERT/UPDATE/DELETE forms |
+| `rules.py` | LIMIT a,b; LIKE; `<=>`, `&&`, `||`; FROM DUAL; INSERT IGNORE / REPLACE |
+| `temporal.py`, `strings.py`, `numeric.py`, `control.py`, `aggregate.py`, `admin.py` | functions per area; GROUP_CONCAT, ROLLUP, aggregates; SHOW / DESCRIBE |
+
+`sqlpad/bigquery/`: `temporal`, `strings`, `arrays`, `mathconv`, `aggregate`, `rules`,
+`helpers`. `standard` dialect: no translation.
+
+Error messages the user sees: `Not valid in MySQL 8` (real MySQL rejects it too),
+`Not what you expect in MySQL 8` (date arithmetic), `SQLPad limitation` (valid MySQL),
+`[SQLPad note]` (engine error that may be the tool's fault).
+
+## QA rules and commands
+
+```bash
+python tests/run_all.py                       # run after ANY change
+python tests/compat/run_compat.py --dialect mysql|bigquery [--file X] [-v]
+python tests/compat/differential.py           # after touching any macro
+python tests/compat/audit_functions.py --dialect mysql|bigquery
+python tests/mysql_qa/test_<name>.py          # one analyst suite
+```
+
+- **Compare values, never only "it ran".**
+- **Test every new rejection rule both ways.** A false rejection of valid SQL is as
+  bad as a wrong value for this user.
+- `tests/mysql_qa/harness.py`: `oracle` (vs SQLite), `expect`, `expect_ok`,
+  `expect_error`; fixtures `TABLES`. `SQLPAD_SRC=<dir>` tests a frozen copy of
+  `sqlpad/` (use it so QA subagents are not disturbed by parallel edits).
+- `run_all.py` has `KNOWN` failure counts and reads each suite's **last** `checks=`
+  line (reading the first once hid 7 failures). Lower KNOWN when you fix something.
+- Manual cases: `tests/compat/cases/*.json`; principled skips with reasons in
+  `tests/compat/known_skips*.json`.
+
+## Gotchas learned (dialect layer)
+
+- **Never give a macro typed overloads** (`(x VARCHAR) AS .., (x) AS ..`): with an
+  aggregate/window argument DuckDB picks the wrong one and returns silently wrong
+  numbers. Dispatch with `typeof()` + `cast_to_type()` in one body.
+- Never define macros named like operators or core aggregates/window functions
+  (they break `SUM(x)+1` and windows).
+- DuckDB rejects aggregates and windows inside `TRY()`; use CASE guards.
+- A TEMP macro named like a builtin shadows it; inside macros call the real one as
+  `system.main.<fn>()`; some builtins call others (`round_even` calls `round`).
+- A recursive macro hangs DuckDB instead of failing: run suites with a timeout and
+  use `python -u` when debugging.
+- DuckDB's `/` and AVG return DOUBLE, so ROUND goes through DECIMAL (semantics.py)
+  to round half away from zero as MySQL does.
+- Generated text may be tokenized again by a later handler (`tokenize_plain` keeps
+  `E'..'` literals whole).
+- When patching files from a shell, heredocs can collapse backslashes: write scripts
+  to a file with an editor tool. Keep the files' CRLF endings.
+
+## Environment & constraints
+
+- Windows; the user's shell is PowerShell; `.bat` launchers wrap the Anaconda path.
+- **The app takes no dependencies beyond what Anaconda ships** (plus DuckDB): it must
+  work where nothing else can be installed, with no network.
+- Keep computer-specific details (user names, personal paths, anything about where
+  the user works) out of committed files.
+
+## Git
+
+- Own repo, branch `main`, remote `origin` = https://github.com/EladOzCohen/sql__emulator.git.
+- On one computer this folder also sits inside an unrelated git repo rooted at the
+  home directory: always commit to the sqlpad repo.
+- The user moves between computers through GitHub: `git pull` when starting; when
+  finishing offer to update this file, commit and push. Push only when they ask.
+- Never commit the user's own data: a new `data/<folder>/` may hold private files
+  (check `git status` before `git add`; never `git add -A` blindly).
+- Do not push old local backup branches: history was rewritten once on purpose.
+- `sql_cookbook_tables.zip` (untracked) is the user's original download; leave it.
+
+## How to run
+
+```bash
+ide.bat          # native PyQt5 IDE (optional arg: a dialect)
+watch.bat        # menu -> live .sql watcher
+repl.bat         # menu -> interactive REPL
+bigquery.bat     # watcher straight in BigQuery mode
+
+python -m sqlpad [-d standard|mysql|bigquery] [--db FILE] <command>
+#   ide | watch [file.sql] | repl | run "<sql>" | tables | databases | sync
+#   import <file> <table> [--sheet N]     CSV or Excel
+#   reset <db> [-y]                       rebuild a database from its CSVs
+```
+
+`--db` / `$SQLPAD_DB` override the default database file; `$SQLPAD_DATA` overrides
+`data/` (`databases/` is its sibling). `-d` aliases: `bq`, `duckdb`, `my`, `google`.
+
+A copy of the project downloaded as a ZIP does not update with `git pull`. A user who
+runs the IDE from such a copy needs the code copied over (ask first; never overwrite
+`data/`, `databases/`, `*.duckdb`, `query*.sql` or `ide_settings.ini`).
+
+## Architecture / file map (core)
+
+```
+sqlpad/
+  __main__.py   CLI dispatch; --dialect flag + interactive entry menu
+  core.py       connect()/connect_ex(), run_statement -> Result, import_file, list_tables
+  catalog.py    folder->database mapping, ATTACH, CSV sync, reset, active-db memory
+  dialects.py   Dialect dataclass + registry, resolve(), cheat-sheets
+  translate.py  SQL text translation toolkit
+  render.py     statement splitting (dialect-aware quotes/comments), table output
+  watch.py      poll the scratch file, re-run it, print results
+  repl.py       prompt_toolkit prompt; .help .databases .use .sync .reset .tables
+                .schema .import .read .dialect .width .quit
+  ide.py        PyQt5 IDE: editor (Tab indents, zoom), highlighter, results grid,
+                database tree, dialect combo, Sync, open/save, CSV export,
+                "SQL" button (translation). Ctrl+Enter = statement at cursor or
+                selection, Ctrl+Shift+Enter = all
+query.sql, query_mysql.sql, query_bigquery.sql    scratch files
+data/shop/                 customers (8 rows: customer_id,name,city,signup_date),
+                           orders (15 rows: order_id,customer_id,product,category,
+                           amount,order_date)
+data/sql_cookbook_csv/     the 21 tables of the SQL Cookbook (emp, dept, t1..t500 ..)
+tests/                     run_all.py, compat/, mysql_qa/
+```
+
+## Databases (catalog) — design and rules
+
+- **Folder = database, CSV = table.** `catalog.ident()` turns other characters into
+  `_`, prefixes a leading digit with `_`, suffixes reserved/colliding names `_2`.
+  Folders starting with `.` or `_` are ignored. Only `.csv`/`.tsv` are loaded.
+- One DuckDB file per database (`databases/<name>.duckdb`), ATTACHed on connect.
+  The default database is named after the `--db` file stem (`practice`).
+- Strict like MSSQL: unqualified names resolve only in the active database
+  (`USE name;`); `db.table` works across databases (user confirmed this model).
+- Active database is remembered in `databases/_state.json` (not by the watcher).
+- A CSV is (re)loaded only if new or its mtime/size changed, so dropped tables are
+  not resurrected and DML survives restarts. `reset` rebuilds from the CSVs and
+  destroys changes (confirmation required).
+- User decisions: changes persist plus a Reset button.
+
+## Gotchas learned (app)
+
+- A loose file in `data/` is not a table; only files in `data/<folder>/` load.
+- DuckDB locks database files: while the IDE is open, CLI commands on them fail.
+  Test in a temp workspace (`$SQLPAD_DATA`, temp `--db`), or attach READ_ONLY.
+- Headless GUI check: `win.setAttribute(Qt.WA_DontShowOnScreen)`, `win.show()`,
+  `win.grab().save("x.png")`.
+- CSV/TSV import uses DuckDB `read_csv_auto`; Excel uses pandas + openpyxl.
+- `USE x` returns one `Success` column; `run_statement` treats it as no result.
+- `LF will be replaced by CRLF` on commit is harmless.
+
+## Backlog (nothing committed to)
+
+- Per-folder column type overrides (all-empty and true/false CSV columns).
+- Load `.xlsx` files placed inside `data/<folder>/`.
+- CLI `--use <db>`; REPL `.export`; watcher header with the active database.
+- Update the BigQuery cheat-sheet; BigQuery open items above; README is not updated
+  for the dialect layer.
+
+## Working with this user
+
+- **Reply in Hebrew**, short and direct. Code, comments and identifiers in English.
+- Windows + PowerShell. Ask before deleting or moving data files; ask rather than
+  guess. Step-by-step guidance for setup tasks.
+- They rely on the results, so report plainly what was verified, what was not, and
+  your own mistakes. Do not claim "it works" beyond what a test showed.
+- **"משטר צנע" (token-frugal mode)**, when they ask for it (their skill `tzena-mode`
+  may be missing on this computer, so the rules are here): save tokens as long as
+  quality does not suffer; where you are highly confident saving would hurt, spend
+  what is needed and say so. You lead, decide and review. Delegate only technical,
+  well-specified work that would pull much output into your context, with explicit
+  cheap settings: haiku/low for running tests and searching; sonnet/low for precise
+  mechanical edits and routine tests; sonnet/medium for bounded work needing
+  judgment; keep design, root-cause analysis, safety and final review yourself.
+  Fresh agents with short self-contained briefs and short reports; parallel writers
+  get separate files; verify their claims by comparing actual results to expected.
