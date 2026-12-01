@@ -136,8 +136,10 @@ def h_group_concat(args: list[tr.Arg]) -> str | None:
             keys.append(f"{text} DESC NULLS LAST" if desc else f"{text} ASC NULLS FIRST")
         if keys:
             order_sql = " ORDER BY " + ", ".join(keys)
-    d = "DISTINCT " if distinct else ""
-    return f"string_agg({d}{e}, {sep}{order_sql})"
+    if distinct:      # DuckDB's DISTINCT is case-sensitive; keep the first spelling of each
+        return (f"_my_gc_distinct(list(CAST({e} AS VARCHAR){order_sql}), {sep}, "
+                f"{'FALSE' if order_sql else 'TRUE'})")
+    return f"string_agg({e}, {sep}{order_sql})"
 
 
 # --------------------------------------------------------------------------- #
@@ -721,7 +723,21 @@ def f_json_format(s):
 # --------------------------------------------------------------------------- #
 #  Registration
 # --------------------------------------------------------------------------- #
+def gc_distinct(values, separator, sort):
+    if values is None:
+        return None
+    seen: dict = {}
+    for v in values:
+        if v is not None:
+            seen.setdefault(v.casefold(), v)
+    keys = sorted(seen) if sort else list(seen)
+    return str(separator).join(seen[k] for k in keys) if seen else None
+
+
 def register(con) -> None:
+    con.create_function("_my_gc_distinct", gc_distinct,
+                        [H.T.DuckDBPyType("VARCHAR[]"), H.VARCHAR, H.T.BOOLEAN], H.VARCHAR,
+                        null_handling="special")
     V, B, BLOB = H.VARCHAR, H.BIGINT, H.T.BLOB
     u = lambda name, fn, params, ret: H.udf(con, name, fn, params, ret)  # noqa: E731
     u("_my_inet_aton", f_inet_aton, [V], B)

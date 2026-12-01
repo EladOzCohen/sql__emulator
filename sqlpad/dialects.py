@@ -100,6 +100,7 @@ _MYSQL = Dialect(
         "  Not supported: @user variables, most ALTER TABLE forms, zero dates, CREATE DATABASE.\n"
         "  Text in arithmetic ('1' + 1) and in ABS / FLOOR / CEIL / SIGN is an error.\n"
         "  IFNULL(text_column, 0) fails: use a text default. TIME values are text.\n"
+        "  CSV columns get guessed types: an all-empty column is text, decimals are DOUBLE.\n"
         "  Not every MySQL error is reproduced: SQL that runs here can still fail in MySQL.\n"
     ),
 )

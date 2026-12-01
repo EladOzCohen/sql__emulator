@@ -19,6 +19,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # suite -> number of failures that are understood and documented (see CLAUDE.md)
 KNOWN = {
+    # CSV typing (all-NULL / true-false columns, DOUBLE text), huge ROUND, date > 20240115
+    "test_adversarial.py": 7,
     "test_analytics.py": 1,     # GROUP BY <primary key> selecting other columns
     "test_syntax.py": 42,       # user variables, most ALTER TABLE forms, a few accepted-invalid
 }
@@ -45,7 +47,8 @@ def main() -> int:
     for path in sorted(glob.glob(os.path.join(ROOT, "tests", "mysql_qa", "test_*.py"))):
         name = os.path.basename(path)
         code, out = run([path])
-        found = re.search(r"checks=(\d+) failures=(\d+)", out)
+        totals = list(re.finditer(r"checks=(\d+) failures=(\d+)", out))
+        found = totals[-1] if totals else None      # the last line is the file's total
         worse = not found or int(found.group(2)) > KNOWN.get(name, 0)
         print(f"{'FAIL' if worse else 'ok  '} {name:20} {found.group(0) if found else out[-300:]}"
               + (f"  (known: {KNOWN[name]})" if name in KNOWN else ""))

@@ -185,6 +185,52 @@ def _is_condition(toks: list[tr.Tok], open_: int, close: int) -> bool:
     return found
 
 
+def _condition_columns(toks: list[tr.Tok]) -> list[tuple[int, int]]:
+    """Select items that are a bare condition (`status = 'paid' AS is_paid`).
+    MySQL returns 1 / 0, which later arithmetic relies on."""
+    spans: list[tuple[int, int]] = []
+    for s, t in enumerate(toks):
+        if not t.is_word("SELECT"):
+            continue
+        depth, found, cases = 0, False, 0
+        start = tr.next_sig(toks, s)
+        if start < len(toks) and toks[start].is_word("DISTINCT", "ALL"):
+            start = tr.next_sig(toks, start)
+        for j in range(start, len(toks) + 1):
+            x = toks[j] if j < len(toks) else None
+            ends = x is None or (depth == 0 and (x.is_punct(",", ";", ")")
+                                 or x.is_word("FROM", "UNION", "INTERSECT", "EXCEPT", "WHERE",
+                                              "ORDER", "LIMIT")))
+            if ends:
+                if found:
+                    last = tr.prev_sig(toks, j)
+                    before = tr.prev_sig(toks, last)
+                    if before >= start and toks[before].is_word("AS"):
+                        last = tr.prev_sig(toks, before)
+                    elif (before >= start and toks[last].kind in (tr.WORD, tr.BQ)
+                          and not toks[last].is_word("NULL", "TRUE", "FALSE", "END", "UNKNOWN")
+                          and (toks[before].kind in (tr.NUM, tr.STR) or toks[before].is_punct(")"))):
+                        last = before                         # alias without AS
+                    spans.append((start, last + 1))
+                if x is None or not x.is_punct(","):
+                    break
+                start, found = tr.next_sig(toks, j), False
+                continue
+            if x.is_punct("("):
+                depth += 1
+            elif x.is_punct(")"):
+                depth -= 1
+            elif x.is_word("CASE"):
+                cases += 1
+            elif x.is_word("END") and cases:
+                cases -= 1
+            elif depth == 0 and not cases and (
+                    (x.kind == tr.PUNCT and x.text in _COMPARISON)
+                    or x.is_word("LIKE", "IN", "BETWEEN", "IS", "REGEXP", "RLIKE")):
+                found = True
+    return spans
+
+
 def boolean_arithmetic(toks: list[tr.Tok]) -> list[tr.Tok]:
     """MySQL conditions are 1/0; DuckDB cannot multiply or add booleans."""
     wrap: list[tuple[int, int]] = []
@@ -195,24 +241,44 @@ def boolean_arithmetic(toks: list[tr.Tok]) -> list[tr.Tok]:
         if close < 0 or not _is_condition(toks, i, close):
             continue
         p, n = tr.prev_sig(toks, i), tr.next_sig(toks, close)
+        start = i
         if p >= 0 and toks[p].kind == tr.WORD and toks[p].upper not in _NOT_A_CALL:
-            continue                                      # a function call
+            if not toks[p].is_word("MAX", "MIN", "ANY_VALUE"):
+                continue                                  # some other function call
+            start, p = p, tr.prev_sig(toks, p)            # MAX(a = 'x') is 1 / 0 too
         before = p >= 0 and toks[p].is_punct("+", "-", "*", "/")
         if before and toks[p].text == "*":                # SELECT * (…) is not a product
             q = tr.prev_sig(toks, p)
             before = q >= 0 and (toks[q].kind in (tr.NUM, tr.STR) or toks[q].is_punct(")")
                                  or (toks[q].kind == tr.WORD and toks[q].upper not in _NOT_A_CALL))
         after = n < len(toks) and toks[n].is_punct("+", "-", "*", "/")
-        if before or after:
-            wrap.append((i, close))
+        flag = start != i                                 # MAX(cond): always 1 / 0 in MySQL
+        end = close
+        if flag and n < len(toks) and toks[n].is_word("OVER"):
+            m = tr.next_sig(toks, n)
+            if m < len(toks):
+                end = tr.match_paren(toks, m) if toks[m].is_punct("(") else m
+        if end > 0 and (flag or before or after):
+            wrap.append((start, end))
+    for i, t in enumerate(toks):                          # EXISTS (...) + 1
+        if t.is_word("EXISTS"):
+            k = tr.next_sig(toks, i)
+            c = tr.match_paren(toks, k) if k < len(toks) and toks[k].is_punct("(") else -1
+            n, p = tr.next_sig(toks, c) if c > 0 else len(toks), tr.prev_sig(toks, i)
+            if c > 0 and ((n < len(toks) and toks[n].is_punct("+", "-", "*", "/"))
+                          or (p >= 0 and toks[p].is_punct("+", "-"))):
+                wrap.append((i, c))
+    wrap.extend((a, b - 1) for a, b in _condition_columns(toks))
     out: list[tr.Tok] = []
-    opens, closes = {a for a, _ in wrap}, {b for _, b in wrap}
+    opens: dict = {}
+    closes: dict = {}
+    for a, b in wrap:
+        opens[a] = opens.get(a, 0) + 1
+        closes[b] = closes.get(b, 0) + 1
     for i, t in enumerate(toks):
-        if i in opens:
-            out.extend(tr.tokenize_plain("CAST("))
+        out.extend(tr.tokenize_plain("TRY_CAST(" * opens.get(i, 0)))
         out.append(t)
-        if i in closes:
-            out.extend(tr.tokenize_plain(" AS INTEGER)"))
+        out.extend(tr.tokenize_plain(" AS INTEGER)" * closes.get(i, 0)))
     return out
 
 

@@ -166,6 +166,11 @@ def tokenize(sql: str, *, backslash_escapes: bool = True,
             else:
                 toks.append(Tok(COMMENT, sql[i:j]))
             i = j
+        elif (not backslash_escapes and not hash_comments and ch == "E" and sql.startswith("E'", i)
+              and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] in "_$"))):
+            _raw, val, end = _read_quoted(sql, i + 1, "'", True)
+            toks.append(Tok(STR, sql[i:end], val))
+            i = end
         elif ch == "'":
             if bq_strings and sql.startswith("'''", i):
                 raw, val, i = _read_triple(sql, i, "'", backslash_escapes)

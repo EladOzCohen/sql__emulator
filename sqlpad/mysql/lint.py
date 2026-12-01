@@ -10,7 +10,7 @@ from .. import translate as tr
 
 _UNITS = frozenset("microsecond second minute hour day week month quarter year".split())
 _NOT_ALIAS = _UNITS | frozenset(
-    "from as end null true false asc desc select distinct all and or not".split())
+    "from as end null true false asc desc select distinct all and or not interval current".split())
 _SET_OPERATORS = ("UNION", "INTERSECT", "EXCEPT")
 _AFTER_WHERE = ("GROUP", "HAVING", "ORDER", "LIMIT", "WINDOW") + _SET_OPERATORS
 
@@ -91,7 +91,8 @@ def _references(sig: list[tr.Tok], a: int, b: int, name: str) -> bool:
             before = sig[i - 1] if i else None
             after = sig[i + 1] if i + 1 < len(sig) else None
             if not (before is not None and (before.is_punct(".") or before.is_word("AS"))) \
-                    and not (after is not None and after.is_punct("(", ".")):
+                    and not (after is not None and (after.is_punct("(", ".") or after.kind == tr.STR
+                                                    or after.is_word("ROW"))):   # DATE '..', CURRENT ROW
                 return True
         i += 1
     return False
@@ -141,9 +142,13 @@ def check_date_arithmetic(con, sig) -> str | None:
     operators = [i for i, t in enumerate(sig) if t.is_punct("+", "-")]
     if not operators:
         return None
-    rows = con.execute("SELECT lower(column_name), data_type FROM duckdb_columns() WHERE NOT internal").fetchall()
+    used = {_name(t) for t in sig} - {None}
+    rows = [(n, t) for table, n, t in con.execute(
+        "SELECT lower(table_name), lower(column_name), data_type FROM duckdb_columns() "
+        "WHERE NOT internal").fetchall() if table in used]     # only tables named here
     dated = {n for n, t in rows if t == "DATE" or t.startswith("TIMESTAMP")}
     dated -= {n for n, t in rows if not (t == "DATE" or t.startswith("TIMESTAMP"))}
+    dated -= {_name(sig[i]) for i in range(1, len(sig)) if sig[i - 1].is_word("AS")}   # redefined
     for i in operators:
         if i == 0 or i + 1 >= len(sig):
             continue

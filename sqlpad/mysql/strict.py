@@ -133,6 +133,8 @@ def _check_derived_tables(sig, word, punct) -> None:
         if punct(i) == "(" and word(i - 1) in ("FROM", "JOIN") and word(i + 1) in ("SELECT", "WITH"):
             if word(i - 1) == "FROM" and i >= 3 and punct(i - 3) == "(":
                 continue                              # TRIM / EXTRACT (x FROM (...))
+            if any(word(k) in ("BOTH", "LEADING", "TRAILING") for k in range(max(0, i - 4), i)):
+                continue
             j = _closing(punct, len(sig), i)
             if j < 0:
                 continue
@@ -217,7 +219,9 @@ def check(toks: list[tr.Tok]) -> list[tr.Tok]:
                         "use LEAST() / GREATEST().")
             if w in ("GREATEST", "LEAST") and _argument_count(sig, punct, i + 1) < 2:
                 _reject(f"{w}() needs at least two arguments.")
-            if w in _NOT_MYSQL_FUNCTIONS and not aliased and word(i - 1) not in ("INTO", "TABLE", "WITH"):
+            if (w in _NOT_MYSQL_FUNCTIONS and is_query and not aliased
+                    and word(i - 1) not in ("INTO", "TABLE", "WITH", "RECURSIVE")
+                    and not _declares_columns(sig, word, punct, i + 1)):
                 _reject(f"there is no function {w}(): {_NOT_MYSQL_FUNCTIONS[w]}.")
             if w == "COUNT" and punct(i + 2) == ")":
                 _reject("COUNT() needs an argument: COUNT(*) or COUNT(column).")
@@ -238,7 +242,8 @@ def check(toks: list[tr.Tok]) -> list[tr.Tok]:
             _reject("USING SAMPLE. Use ORDER BY RAND() LIMIT n.")
         if w == "BY" and word(i + 1) == "NAME" and word(i - 1) in ("UNION", "ALL"):
             _reject("UNION BY NAME.")
-        if w == "FULL" and word(i + 1) in ("JOIN", "OUTER"):
+        if w == "FULL" and word(i + 1) in ("JOIN", "OUTER") and not any(
+                word(j) == "FULL" and punct(j + 1) == "." for j in range(len(sig))):
             _reject("there is no FULL [OUTER] JOIN. Combine a LEFT JOIN and a RIGHT JOIN with UNION.")
         elif (w == "QUALIFY" and word(i - 1) not in ("WITH", "AS", "SELECT", "BY", "FROM", "JOIN")
               and punct(i - 1) != ","

@@ -197,6 +197,8 @@ for _fn, _bad in _UNARY.items():
     _arg = "x" if _fn in ("abs", "ceil", "ceiling", "floor", "sign") else (
         "CASE WHEN typeof(x) = 'VARCHAR' THEN _mn_num(CAST(x AS VARCHAR)) ELSE TRY_CAST(x AS DOUBLE) END")
     _body = f"system.main.{_fn}({_arg})"
+    if _fn in ("floor", "ceil", "ceiling"):
+        _body = f"CAST({_body} AS BIGINT)"               # MySQL returns an integer
     if _bad:
         _cond = _bad.replace("x", _arg)
         _body = f"CASE WHEN {_cond} THEN NULL ELSE {_body} END"

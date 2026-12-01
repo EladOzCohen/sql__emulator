@@ -22,21 +22,45 @@ pivot pivot_longer pivot_wider placing positional qualify returning semi setof
 similar some summarize symmetric tablesample treat unpack unpivot user variadic verbose
 """.upper().split())
 
-# fine in DuckDB except as an alias written without AS
-_BARE_ALIAS = frozenset("""
-bit boolean coalesce columns data day extract first grouping_id hour last level map
-microsecond minute month name national nchar next none nullif overlay position quarter
-second share struct substring time timestamp trim try_cast type value week year
-xmlattributes xmlconcat xmlelement xmlexists xmlforest xmlnamespaces xmlparse xmlpi
-xmlroot xmlserialize xmltable end offset
+# MySQL reserved words (and literals): never a bare alias, so never quoted as one
+_RESERVED = frozenset("""
+accessible add all alter analyze and as asc asensitive before between bigint binary blob
+both by call cascade case change char character check collate column condition constraint
+continue convert create cross cube cume_dist current_date current_time current_timestamp
+current_user cursor database databases day_hour day_microsecond day_minute day_second dec
+decimal declare default delayed delete dense_rank desc describe deterministic distinct
+distinctrow div double drop dual each else elseif empty enclosed escaped except exists
+exit explain false fetch first_value float for force foreign from fulltext function
+generated get grant group grouping groups having high_priority hour_microsecond
+hour_minute hour_second if ignore in index infile inner inout insensitive insert int
+integer intersect interval into is iterate join json_table key keys kill lag last_value
+lateral lead leading leave left like limit linear lines load localtime localtimestamp
+lock long longblob longtext loop low_priority match maxvalue mediumblob mediumint
+mediumtext middleint minute_microsecond minute_second mod modifies natural not null
+nth_value ntile numeric of on optimize option optionally or order out outer outfile over
+partition percent_rank precision primary procedure purge range rank read reads
+read_write real recursive references regexp release rename repeat replace require
+resignal restrict return revoke right rlike row rows row_number schema schemas select
+sensitive separator set show signal smallint spatial specific sql ssl starting stored
+straight_join system table terminated then tinyblob tinyint tinytext to trailing trigger
+true undo union unique unlock unsigned update usage use using utc_date utc_time
+utc_timestamp values varbinary varchar varying virtual when where while window with
+write xor year_month zerofill unknown
 """.upper().split())
+
+_UNITS = frozenset("""
+MICROSECOND SECOND MINUTE HOUR DAY WEEK MONTH QUARTER YEAR SECOND_MICROSECOND
+MINUTE_MICROSECOND MINUTE_SECOND HOUR_MICROSECOND HOUR_SECOND HOUR_MINUTE
+DAY_MICROSECOND DAY_SECOND DAY_MINUTE DAY_HOUR YEAR_MONTH
+""".split())
+
 
 # words after which an operand is still expected
 _WANTS_OPERAND = frozenset("""
 SELECT WHERE AND OR NOT XOR ON WHEN THEN ELSE BY HAVING FROM IN IS LIKE BETWEEN AS
 LIMIT SET VALUES CASE DIV MOD DISTINCT ALL UNION OFFSET REGEXP RLIKE INTERVAL USING
 WITH RETURN FOR LEADING TRAILING BOTH JOIN RECURSIVE INTO UPDATE TABLE VIEW SEPARATOR
-CURRENT UNBOUNDED PRECEDING FOLLOWING SHOW DESCRIBE EXPLAIN
+CURRENT UNBOUNDED PRECEDING FOLLOWING SHOW DESCRIBE EXPLAIN COLLATE CHARSET
 """.split())
 
 
@@ -65,7 +89,27 @@ def _in_interval(toks: list[tr.Tok], i: int) -> bool:
         elif depth == 0 and (t.is_punct(",", ";") or t.is_word("SELECT", "AS", "FROM", "WHERE")):
             return False
         elif depth == 0 and t.is_word("INTERVAL"):
+            return not any(toks[k].kind == tr.WORD and toks[k].upper in _UNITS
+                           and not toks[min(tr.next_sig(toks, k), len(toks) - 1)].is_punct("(")
+                           for k in range(j + 1, i))
+    return False
+
+
+def _in_select_list(toks: list[tr.Tok], i: int) -> bool:
+    depth = 0
+    for j in range(i - 1, -1, -1):
+        t = toks[j]
+        if t.is_punct(")"):
+            depth += 1
+        elif t.is_punct("("):
+            if depth == 0:
+                return False
+            depth -= 1
+        elif depth == 0 and t.is_word("SELECT"):
             return True
+        elif depth == 0 and t.is_word("FROM", "WHERE", "BY", "HAVING", "ON", "SET", "VALUES",
+                                      "LIMIT", "TABLE", "INTO"):
+            return False
     return False
 
 
@@ -104,10 +148,13 @@ def quote_names(toks: list[tr.Tok]) -> list[tr.Tok]:
         elif word in _ALWAYS:
             statement_verb = i == first or (prev is not None and prev.is_word("SHOW"))
             quote = not called and not statement_verb
-        if not quote and word in _BARE_ALIAS and word not in ("END", "OFFSET") and not qualified:
+        if not quote and word not in _RESERVED and word not in ("END", "OFFSET") \
+                and not qualified and not called:
+            # `COUNT(*) start`: DuckDB refuses many words as an alias without AS
             ends_item = nxt is None or nxt.is_punct(",", ";", ")") or nxt.is_word("FROM")
-            quote = (ends_item and _ends_operand(toks, p) and not _in_interval(toks, i)
-                     and not (prev is not None and prev.is_word("END") and word == "END"))
+            quote = (ends_item and t.text[:1] != "@" and _ends_operand(toks, p)
+                     and _in_select_list(toks, i)
+                     and not (word in _UNITS and _in_interval(toks, i)))
         if quote:
             name = t.text.lower() if word in ("ISNULL", "NOTNULL") else t.text
             out[i] = tr.Tok(tr.WORD, tr.quote_ident(name), t.text)
