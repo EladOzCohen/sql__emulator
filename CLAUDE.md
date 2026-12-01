@@ -2,6 +2,18 @@
 
 Context for continuing work on this project. Read this first.
 
+**On a new computer:** do "Setting up a computer" below, then see the last section
+("Next step: verify MySQL mode against a real MySQL 8").
+
+## Setting up a computer
+
+Verified versions: Python 3.13 (Anaconda) and **DuckDB 1.5.5**. Keep that DuckDB
+version: the dialect layer relies on its behaviour (macro overload resolution,
+`old_implicit_casting`). Also used: `PyQt5` (IDE), `prompt_toolkit`, `pygments`,
+`pandas`, `openpyxl`. Check what is installed first and ask before installing, e.g.
+`<python> -m pip install duckdb==1.5.5`. Then run `<python> tests/run_all.py`: the
+expected end is `ALL OK` (some suites list known failures).
+
 ## What this is
 
 **SQLPad** (GitHub repo `EladOzCohen/sql__emulator`) is a local SQL-practice
@@ -37,13 +49,9 @@ formatted results, with no servers and no installs.
   https://github.com/EladOzCohen/sql__emulator.git.
 - ⚠️ This folder also sits inside a messy home-dir git repo rooted at
   the user home directory. **Always commit to the sqlpad repo, never the home one.**
-- The user controls pushes — commit when asked, do not `git push` unless told.
-- Last commits on `main` (the databases feature below is NOT committed yet unless
-  `git log` shows a newer commit):
-  - `8584db7` Add native PyQt5 SQL IDE
-  - `0a611cd` Add Excel import, SQL Cookbook tables, and project docs
-  - `0c84d01` Add MySQL and BigQuery dialect practice modes
-  - `d8e3956` first version, only duckDB sql syntax support
+- Commit and push when the user asks (they use GitHub to move between computers, so
+  `git pull` when starting and offer to push when finishing). `git log` is the history.
+- Never commit the user's own data: a new `data/<folder>/` may hold private files.
 
 ## How to run
 
@@ -152,30 +160,11 @@ Everything runs on DuckDB. A `Dialect` (in `dialects.py`) carries: `key`,
 `title`, REPL `prompt`, default `scratch` file, a `prelude` (list of statements),
 and a `cheatsheet`.
 
-- The prelude is a set of **`CREATE OR REPLACE TEMP MACRO`** statements that
-  emulate dialect functions on DuckDB. `TEMP` = session-only, so they vanish on
-  disconnect and never pollute `practice.duckdb` or another dialect.
-- `core.connect(db, prelude=dial.prelude)` runs the prelude right after connect.
-
-Three tiers of BigQuery/MySQL support:
-1. **Native** (write as-is): QUALIFY, GROUP BY alias, GROUP BY ALL, trailing
-   commas, COUNT_IF, APPROX_COUNT_DISTINCT, STARTS_WITH/ENDS_WITH,
-   REGEXP_EXTRACT, STRING_AGG, ARRAY_AGG, UNNEST, IFNULL.
-2. **Emulated via TEMP macros:** SAFE_DIVIDE/ADD/SUBTRACT/MULTIPLY/NEGATE,
-   FORMAT_DATE/PARSE_DATE/FORMAT_TIMESTAMP/PARSE_TIMESTAMP, REGEXP_CONTAINS,
-   SPLIT, GENERATE_ARRAY (BigQuery); DATE_FORMAT, STR_TO_DATE (MySQL).
-3. **Cannot emulate (parser-level) — documented, not rewritten:**
-   `* EXCEPT(col)`→`EXCLUDE`, `SAFE_CAST(x AS INT64)`→`TRY_CAST(x AS BIGINT)`,
-   `DATE_TRUNC(d, MONTH)`→`date_trunc('month', d)`,
-   `DATE_DIFF(d1,d2,DAY)`→`date_diff('day', d2, d1)` (note order),
-   `STRUCT(1 AS a)`→`{'a':1}`, `UNNEST(arr) AS x`→`UNNEST(arr) AS t(x)`,
-   `COUNTIF`→`count_if`, `SAFE.FN()`→plain FN, INT64/FLOAT64/STRING→BIGINT/DOUBLE/VARCHAR.
-
-**To add/extend a dialect:** edit `dialects.py` — add macros to the `prelude`
-and lines to the `cheatsheet`. DuckDB macros are scalar/table only (NO aggregate
-macros), so aggregate-style functions must already exist natively or be
-documented. Verify each new macro empirically against DuckDB 1.5.5 before
-shipping (several BigQuery functions take bare keyword args that won't parse).
+- MySQL and BigQuery are translation layers (packages `sqlpad/mysql/`,
+  `sqlpad/bigquery/`): SQL text rewriting plus TEMP macros and Python UDFs. TEMP
+  objects are session-only, so they never pollute a database or another dialect.
+  Details, QA commands and traps: "Dialect fidelity work" below. MySQL has had deep
+  QA; BigQuery has had less.
 
 ## Gotchas learned
 
