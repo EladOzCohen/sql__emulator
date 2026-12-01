@@ -87,13 +87,40 @@ def _h_round(args: list[tr.Arg]):
 # --------------------------------------------------------------------------- #
 #  CAST / CONVERT
 # --------------------------------------------------------------------------- #
+_TEMPORAL_TYPES = ("'DATE', 'TIMESTAMP', 'TIMESTAMP WITH TIME ZONE', 'TIMESTAMP_NS', "
+                   "'TIMESTAMP_MS', 'TIMESTAMP_S'")
+
+
+def _text_prefix(expr: str, pattern: str) -> str:
+    """The leading number of a text as text ('0' when there is none)."""
+    return (f"COALESCE(NULLIF(regexp_extract(CAST({expr} AS VARCHAR), '{pattern}'), ''), "
+            f"CASE WHEN {expr} IS NULL THEN NULL ELSE '0' END)")
+
+
+def _text_or(expr: str, for_text: str, otherwise: str) -> str:
+    """Pick at run time: the column's type is not known when translating."""
+    return f"(CASE WHEN typeof({expr}) = 'VARCHAR' THEN {for_text} ELSE {otherwise} END)"
+
+
 def _cast(expr: str, target: str) -> str | None:
     """DuckDB text for MySQL's CAST(expr AS target); None if it runs unchanged."""
     kind = " ".join(target.upper().split())
+    # text is read like MySQL: its leading number ('12abc' -> 12, 'abc' -> 0, '1.9' -> 1 for
+    # SIGNED), dates in any MySQL spelling ('20240131', '2024/1/5'), invalid dates -> NULL
     if re.fullmatch(r"(SIGNED|UNSIGNED)( INTEGER| INT)?", kind):
-        return f"CAST({expr} AS BIGINT)"
-    if kind in ("DECIMAL", "DEC"):
-        return f"CAST({expr} AS DECIMAL(10, 0))"          # MySQL's default precision
+        return _text_or(expr, f"CAST({_text_prefix(expr, r'^\s*[+-]?\d+')} AS BIGINT)",
+                        f"CAST({expr} AS BIGINT)")
+    m = re.fullmatch(r"(DECIMAL|DEC|NUMERIC)( ?\( ?\d+ ?(, ?\d+ ?)?\))?", kind)
+    if m:
+        target_type = "DECIMAL" + m.group(2).strip() if m.group(2) else "DECIMAL(10, 0)"
+        return _text_or(expr, f"CAST({_text_prefix(expr, r'^\s*[+-]?(\d+\.?\d*|\.\d+)')} AS {target_type})",
+                        f"CAST({expr} AS {target_type})")
+    if kind == "DATE":
+        return (f"(CASE WHEN typeof({expr}) IN ({_TEMPORAL_TYPES}) THEN CAST({expr} AS DATE) "
+                f"ELSE _my_date(CAST({expr} AS VARCHAR)) END)")
+    if re.fullmatch(r"DATETIME( ?\( ?\d ?\))?", kind):
+        return (f"(CASE WHEN typeof({expr}) IN ({_TEMPORAL_TYPES}) THEN CAST({expr} AS TIMESTAMP) "
+                f"ELSE _my_timestamp(CAST({expr} AS VARCHAR)) END)")
     m = re.fullmatch(r"N?CHAR ?\( ?(\d+) ?\)( (CHARACTER SET|CHARSET) \w+)?", kind)
     if m:
         return f"system.main.left(CAST({expr} AS VARCHAR), {m.group(1)})"
@@ -142,7 +169,16 @@ def _null_propagating(name: str):
             return None
         values = [a.text for a in args]
         any_null = " OR ".join(f"({v}) IS NULL" for v in values)
-        return f"(CASE WHEN {any_null} THEN NULL ELSE system.main.{name}({', '.join(values)}) END)"
+        # pick with plain comparisons: they follow the session collation (no case, no
+        # accents) as MySQL does; DuckDB's least()/greatest() compare text by bytes
+        op = "<" if name == "least" else ">"
+        whens = []
+        for i, v in enumerate(values[:-1]):
+            conds = [f"({v}) {op}{'' if j < i else '='} ({w})"
+                     for j, w in enumerate(values) if j != i]
+            whens.append(f"WHEN {' AND '.join(conds)} THEN ({v})")
+        return (f"(CASE WHEN {any_null} THEN NULL {' '.join(whens)} "
+                f"ELSE ({values[-1]}) END)")
     return handler
 
 
@@ -503,6 +539,7 @@ PRELUDE: list[str] = []
 HANDLERS: dict = {
     "ROUND": _h_round,
     "CAST": _h_cast,
+    "DATE": lambda args: _cast(args[0].text, "DATE") if len(args) == 1 else None,
     "CONVERT": _h_convert,
     "GREATEST": _null_propagating("greatest"),
     "LEAST": _null_propagating("least"),
@@ -510,7 +547,73 @@ HANDLERS: dict = {
     "IFNULL": _text_branches("coalesce", 0),
     "COALESCE": _text_branches("coalesce", 0),
 }
-PRE_RULES: list = [datetime_literals, boolean_arithmetic]
+def _select_item_literal(toks, i: int, p: int, n: int) -> bool:
+    """toks[i] is a whole SELECT-list item (`SELECT 1, 1 UNION ...`): the anchor of a
+    recursive CTE fixes its column types, so a running product needs BIGINT there."""
+    if n < len(toks) and not (toks[n].is_punct(",", ")") or toks[n].is_word("AS", "FROM", "UNION")):
+        return False
+    if p < 0:
+        return False
+    if toks[p].is_word("SELECT"):
+        return True
+    if not toks[p].is_punct(","):
+        return False
+    depth = 0
+    for j in range(p - 1, -1, -1):              # the clause this comma list belongs to
+        t = toks[j]
+        if t.is_punct(")"):
+            depth += 1
+        elif t.is_punct("("):
+            if depth == 0:
+                return False
+            depth -= 1
+        elif depth == 0 and t.kind == tr.WORD and t.upper in (
+                "SELECT", "BY", "FROM", "WHERE", "VALUES", "IN", "HAVING", "ON"):
+            return t.upper == "SELECT"
+    return False
+
+
+def bigint_literals(toks: list[tr.Tok]) -> list[tr.Tok]:
+    """Whole-number literals next to + - * become BIGINT.
+
+    DuckDB types 1000 as INTEGER and fails on overflow (123456789 * 1000, a running
+    product in a recursive CTE); MySQL computes integer arithmetic in BIGINT.
+    """
+    recursive = any(t.is_word("RECURSIVE") for t in toks)
+    out: list[tr.Tok] = []
+    for i, t in enumerate(toks):
+        if t.kind == tr.NUM and t.text.isdigit() and int(t.text) < 2 ** 63:
+            p, n = tr.prev_sig(toks, i), tr.next_sig(toks, i)
+            if ((p >= 0 and toks[p].is_punct("+", "-", "*"))
+                    or (n < len(toks) and toks[n].is_punct("+", "-", "*"))
+                    or (recursive and _select_item_literal(toks, i, p, n))):
+                out.append(tr.Tok(tr.WORD, f"CAST({t.text} AS BIGINT)"))
+                continue
+        out.append(t)
+    return out
+
+
+def typed_literals(toks: list[tr.Tok]) -> list[tr.Tok]:
+    """DATE '2024-01-31' / TIMESTAMP '...' -> one CAST(...) primary, so later rules
+    (d + INTERVAL 1 DAY, comparisons) treat the whole literal as one value."""
+    out: list[tr.Tok] = []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t.is_word("DATE", "TIMESTAMP"):
+            n = tr.next_sig(toks, i)
+            p = tr.prev_sig(toks, i)
+            after_dot = p >= 0 and toks[p].is_punct(".")
+            if n < len(toks) and toks[n].kind == tr.STR and not after_dot:
+                out.extend(tr.tokenize_plain(f"CAST({toks[n].text} AS {t.upper})"))
+                i = n + 1
+                continue
+        out.append(t)
+        i += 1
+    return out
+
+
+PRE_RULES: list = [typed_literals, datetime_literals, boolean_arithmetic]
 POST_RULES: list = [case_text_branches]
 
 

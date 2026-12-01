@@ -123,9 +123,9 @@ def h_group_concat(args: list[tr.Arg]) -> str | None:
     if not exprs:
         return None
     if len(exprs) == 1:
-        e = exprs[0]
+        e = f"_my_str({exprs[0]})"          # numbers print as MySQL does (1, not 1.0)
     else:   # several expressions are concatenated; one NULL makes the whole row NULL
-        e = "(" + " || ".join(f"CAST({x} AS VARCHAR)" for x in exprs) + ")"
+        e = "(" + " || ".join(f"_my_str({x})" for x in exprs) + ")"
     order_sql = ""
     if order_at is not None:
         o_end = sep_at[0] if sep_at is not None and sep_at[0] > order_at[1] else len(toks)
@@ -137,7 +137,7 @@ def h_group_concat(args: list[tr.Arg]) -> str | None:
         if keys:
             order_sql = " ORDER BY " + ", ".join(keys)
     if distinct:      # DuckDB's DISTINCT is case-sensitive; keep the first spelling of each
-        return (f"_my_gc_distinct(list(CAST({e} AS VARCHAR){order_sql}), {sep}, "
+        return (f"_my_gc_distinct(list({e}{order_sql}), {sep}, "
                 f"{'FALSE' if order_sql else 'TRUE'})")
     return f"string_agg({e}, {sep}{order_sql})"
 

@@ -399,3 +399,18 @@ tests/                     run_all.py, compat/, mysql_qa/
   judgment; keep design, root-cause analysis, safety and final review yourself.
   Fresh agents with short self-contained briefs and short reports; parallel writers
   get separate files; verify their claims by comparing actual results to expected.
+
+## RESUME HERE (2026-12-01, stopped mid-work)
+Deep QA ran (3 agents, ~1170 queries; files and minimal repros in tests/mysql_qa/deep/).
+WIP commit (NOT pushed, NOT copied to the main folder, full suite NOT yet run on it):
+DATE '..' + INTERVAL; DATE()/CAST AS DATE/DATETIME via _my_date/_my_timestamp ('20240131',
+invalid -> NULL); CAST text AS SIGNED/DECIMAL by leading number; collation
+nocase.noaccent; LEAST/GREATEST by collation; DOUBLE -> text without '.0' (CONCAT,
+GROUP_CONCAT); integer literals next to + - * (and SELECT-list items in WITH RECURSIVE)
+-> BIGINT. Each was checked against the server by hand.
+Next: run tests/run_all.py and diff_file.py on the deep/*.sql files; fix regressions;
+then commit, copy changed sqlpad/ files to the main folder, push. Still to fix:
+DATE_ADD(NULL, ..) (cast_to_type error), DATE_FORMAT(x, NULL / '') -> NULL, ROLLUP tie
+order with a user ORDER BY (append GROUPING keys), GROUP_CONCAT() OVER and bad INTERVAL /
+EXTRACT units (DAYS, dow) should be rejected, JOIN USING column order for SELECT *,
+lateral-alias lint uses all tables' columns, TIME + INTERVAL -> NULL, DATETIME(3) text.

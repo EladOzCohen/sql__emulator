@@ -754,8 +754,14 @@ def _m(name: str, *defs: str) -> str:
 
 
 # text form of any value, the way MySQL converts it (BOOLEAN -> 1/0, BLOB -> text)
+# (a DOUBLE prints like MySQL: 1 not 1.0, 0 not 0.0, 1e20 not 1e+20)
 _STR = ("CASE typeof(x) WHEN 'BOOLEAN' THEN (CASE WHEN CAST(x AS VARCHAR) = 'true' THEN '1' ELSE '0' END) "
-        "WHEN 'BLOB' THEN _my_unesc(CAST(x AS VARCHAR)) ELSE CAST(x AS VARCHAR) END")
+        "WHEN 'BLOB' THEN _my_unesc(CAST(x AS VARCHAR)) "
+        "WHEN 'DOUBLE' THEN regexp_replace(regexp_replace(CAST(x AS VARCHAR), '\\.0$', ''), "
+        "'e\\+?(-?)0*(\\d)', 'e\\1\\2') "
+        "WHEN 'FLOAT' THEN regexp_replace(regexp_replace(CAST(x AS VARCHAR), '\\.0$', ''), "
+        "'e\\+?(-?)0*(\\d)', 'e\\1\\2') "
+        "ELSE CAST(x AS VARCHAR) END")
 # bytes of any value
 _BYTES = ("CASE typeof(x) WHEN 'BLOB' THEN _my_unesc_blob(CAST(x AS VARCHAR)) "
           "ELSE _my_enc(_my_str(x)) END")

@@ -23,7 +23,7 @@ from ..translate import Translator
 
 # MySQL defaults that DuckDB exposes as settings
 SESSION = [
-    "SET default_collation = 'nocase'",             # case-insensitive text comparison
+    "SET default_collation = 'nocase.noaccent'",    # like utf8mb4_0900_ai_ci: no case, no accents
     "SET old_implicit_casting = true",              # date >= 'text', 1 = '1'
     "SET ieee_floating_point_ops = false",          # 1/0 -> NULL (not inf)
     "SET default_null_order = 'nulls_first_on_asc_last_on_desc'",   # NULL sorts lowest
@@ -61,6 +61,7 @@ def build_translator() -> Translator:
         t.post_rules.extend(m.POST_RULES)
     # last: works on the final DuckDB text, so no handler rewrites the CASE it builds
     t.post_rules.append(semantics.text_number_compare)
+    t.post_rules.append(semantics.bigint_literals)       # after it: it reads plain numbers
     return t
 
 
