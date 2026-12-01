@@ -40,13 +40,14 @@ def _load(name: str):
         return None
 
 
-from . import rules  # noqa: E402  (plain module, no dependencies on the others)
+from . import names, rules  # noqa: E402  (plain modules, no dependencies on the others)
 
 MODULES = tuple(m for m in (_load(n) for n in _MODULE_NAMES) if m is not None)
 
 
 def build_translator() -> Translator:
     t = Translator(backslash_escapes=True, hash_comments=True)
+    t.name_rules.extend(names.NAME_RULES)   # first: they look at the user's own words
     t.pre_rules.extend(rules.PRE_RULES)
     t.post_rules.extend(rules.POST_RULES)
     for m in MODULES:

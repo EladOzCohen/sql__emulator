@@ -220,7 +220,17 @@ def _b_json_object(inner, over):
                  parts[1], ")", over, ")")
 
 
+def _b_avg(inner, over):
+    """AVG(a = b) is routine in MySQL; DuckDB has no avg(BOOLEAN). A plain CAST: text
+    or dates that are not numbers still raise instead of silently turning NULL."""
+    head, rest = "", inner
+    if _starts_distinct(inner):
+        head, rest = "DISTINCT ", inner[_first_sig(inner) + 1:]
+    return _join("avg(", head, "CAST(", rest, " AS DOUBLE))", over)
+
+
 _AGG_BUILDERS = {
+    "AVG": _b_avg,
     "BIT_AND": _b_bit("bit_and", "18446744073709551615"),
     "BIT_OR": _b_bit("bit_or", "0"),
     "BIT_XOR": _b_bit("bit_xor", "0"),

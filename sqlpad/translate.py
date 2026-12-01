@@ -567,6 +567,15 @@ def _is_column_ref(item: list[Tok]) -> bool:
     return True
 
 
+def _is_plain_column(sig: list[Tok]) -> bool:
+    """`name` / `t.name` as typed by the user, whatever the name is."""
+    parts = [t for t in sig if not _skip(t)]
+    return (len(parts) % 2 == 1 and all(
+        (t.kind in (WORD, BQ) and t.upper not in ("NULL", "TRUE", "FALSE")) if i % 2 == 0
+        else t.is_punct(".") for i, t in enumerate(parts))
+        and not (len(parts) == 1 and parts[0].upper.startswith(("CURRENT_", "LOCAL", "UTC_", "@"))))
+
+
 def keep_column_names(raw: list[Tok], before: list[Tok], after: list[Tok],
                       style: str = "expression") -> list[Tok]:
     """Name un-aliased SELECT items the way the source dialect would.
@@ -594,7 +603,8 @@ def keep_column_names(raw: list[Tok], before: list[Tok], after: list[Tok],
         else:
             wanted = (detokenize(before[b0:b1]) != detokenize(item_after)
                       and not _has_alias(before[b0:b1]) and bool(strip(raw[b0:b1]))
-                      and not sig_before[0].is_punct("*"))
+                      and not sig_before[0].is_punct("*")
+                      and not _is_plain_column(strip(raw[b0:b1])))
             name = " ".join(detokenize(strip(raw[b0:b1])).split()) if wanted else ""
         if wanted:
             core = strip(item_after)
@@ -624,6 +634,7 @@ class Translator:
         self.unnamed_style = unnamed_style        # "expression" | "fN" | None
         self.bq_strings = bq_strings
         self.handlers: dict[str, Handler] = {}
+        self.name_rules: list[Rule] = []    # length-preserving, applied to the user's own text
         self.pre_rules: list[Rule] = []     # before call handlers
         self.post_rules: list[Rule] = []    # after call handlers
 
@@ -635,6 +646,8 @@ class Translator:
         raw = tokenize(sql, backslash_escapes=self.backslash_escapes,
                        hash_comments=self.hash_comments, bq_strings=self.bq_strings)
         before = normalize_literals(raw)
+        for rule in self.name_rules:
+            before = rule(before)
         toks = before
         for rule in self.pre_rules:
             toks = rule(toks)
