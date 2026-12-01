@@ -20,10 +20,10 @@ from . import catalog, core, dialects, render
 from .server import ServerError
 
 try:
-    from PyQt5.QtCore import QSettings, Qt, QTimer, QUrl, pyqtSignal
+    from PyQt5.QtCore import QSettings, QSize, Qt, QTimer, QUrl, pyqtSignal
     from PyQt5.QtGui import (
         QColor, QDesktopServices, QFont, QFontMetrics, QFontMetricsF,
-        QKeySequence, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
+        QKeySequence, QPainter, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
     )
     from PyQt5.QtWidgets import (
         QAbstractItemView, QAction, QApplication, QComboBox, QDialog, QFileDialog,
@@ -108,6 +108,20 @@ def _wheel_zoom(widget, event) -> bool:
     return True
 
 
+class _LineNumberArea(QWidget):
+    """The gutter left of the editor that shows line numbers."""
+
+    def __init__(self, editor):
+        super().__init__(editor)
+        self.editor = editor
+
+    def sizeHint(self):  # noqa: N802 (Qt signature)
+        return QSize(self.editor.gutter_width(), 0)
+
+    def paintEvent(self, event):  # noqa: N802 (Qt signature)
+        self.editor.paint_gutter(event)
+
+
 class SqlEditor(QPlainTextEdit):
     """SQL editor with IDE-style Tab / Shift+Tab and Ctrl+wheel zoom.
 
@@ -118,6 +132,60 @@ class SqlEditor(QPlainTextEdit):
 
     INDENT = "    "
     zoom_requested = pyqtSignal(int)      # +1 zoom in, -1 zoom out
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.line_area = _LineNumberArea(self)
+        self.blockCountChanged.connect(self._update_gutter_width)
+        self.updateRequest.connect(self._update_gutter)
+        self.cursorPositionChanged.connect(self.line_area.update)   # current line is brighter
+        self._update_gutter_width()
+
+    # ---- line numbers ------------------------------------------------------ #
+    def gutter_width(self) -> int:
+        digits = max(3, len(str(max(1, self.blockCount()))))
+        return 14 + self.fontMetrics().horizontalAdvance("9") * digits
+
+    def _update_gutter_width(self, *_args) -> None:
+        self.setViewportMargins(self.gutter_width(), 0, 0, 0)
+
+    def _update_gutter(self, rect, dy) -> None:
+        if dy:
+            self.line_area.scroll(0, dy)
+        else:
+            self.line_area.update(0, rect.y(), self.line_area.width(), rect.height())
+        if rect.contains(self.viewport().rect()):
+            self._update_gutter_width()
+
+    def setFont(self, font):  # noqa: N802 - the gutter follows the editor's zoom
+        super().setFont(font)
+        self.line_area.setFont(font)
+        self._update_gutter_width()
+
+    def resizeEvent(self, event):  # noqa: N802 (Qt signature)
+        super().resizeEvent(event)
+        cr = self.contentsRect()
+        self.line_area.setGeometry(cr.left(), cr.top(), self.gutter_width(), cr.height())
+
+    def paint_gutter(self, event) -> None:
+        painter = QPainter(self.line_area)
+        painter.fillRect(event.rect(), QColor("#1e1e1e"))
+        current = self.textCursor().blockNumber()
+        block = self.firstVisibleBlock()
+        number = block.blockNumber()
+        top = round(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
+        bottom = top + round(self.blockBoundingRect(block).height())
+        height = self.fontMetrics().height()
+        width = self.line_area.width() - 8
+        while block.isValid() and top <= event.rect().bottom():
+            if block.isVisible() and bottom >= event.rect().top():
+                painter.setPen(QColor("#c6c6c6") if number == current else QColor("#6e7681"))
+                painter.drawText(0, top, width, height, Qt.AlignRight, str(number + 1))
+            block = block.next()
+            top = bottom
+            bottom = top + round(self.blockBoundingRect(block).height())
+            number += 1
+        painter.end()
 
     def wheelEvent(self, event):  # noqa: N802 (Qt signature)
         if not _wheel_zoom(self, event):
