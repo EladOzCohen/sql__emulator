@@ -174,25 +174,110 @@ class SqlEditor(QPlainTextEdit):
             self.setTextCursor(cursor)
 
 
+def _looks_numeric(text: str) -> bool:
+    try:
+        float(text)
+        return True
+    except ValueError:
+        return False
+
+
 class ResultsTable(QTableWidget):
-    """Results grid; Ctrl+wheel zooms like the editor."""
+    """Results grid: Ctrl+wheel zooms the grid; Ctrl+C / right-click copies cells.
+
+    Click a cell, drag or Ctrl/Shift-click for several, or click a column header
+    to select the whole column.
+    """
 
     zoom_requested = pyqtSignal(int)
+    insert_requested = pyqtSignal(str)    # text to put into the editor at the cursor
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._menu)
 
     def wheelEvent(self, event):  # noqa: N802 (Qt signature)
         if not _wheel_zoom(self, event):
             super().wheelEvent(event)
 
+    def keyPressEvent(self, event):  # noqa: N802 (Qt signature)
+        if event.matches(QKeySequence.Copy):
+            self.copy_cells()
+        else:
+            super().keyPressEvent(event)
+
+    # ---- selection -> text ------------------------------------------------ #
+    def _selected_grid(self) -> tuple[list[int], list[list[str]]]:
+        """(columns, rows of cell texts) covering the selected cells, in grid order."""
+        cells = {(i.row(), i.column()) for i in self.selectedIndexes()}
+        if not cells:
+            return [], []
+        rows = sorted({r for r, _ in cells})
+        cols = sorted({c for _, c in cells})
+        grid = []
+        for r in rows:
+            line = []
+            for c in cols:
+                item = self.item(r, c)
+                line.append(item.text() if (r, c) in cells and item is not None else "")
+            grid.append(line)
+        return cols, grid
+
+    def _values(self) -> list[str]:
+        cells = sorted((i.row(), i.column()) for i in self.selectedIndexes())
+        return [self.item(r, c).text() for r, c in cells if self.item(r, c) is not None]
+
+    def copy_cells(self, headers: bool = False) -> None:
+        cols, grid = self._selected_grid()
+        if not grid:
+            return
+        lines = ["\t".join(row) for row in grid]
+        if headers:
+            names = [self.horizontalHeaderItem(c).text() if self.horizontalHeaderItem(c) else ""
+                     for c in cols]
+            lines.insert(0, "\t".join(names))
+        QApplication.clipboard().setText("\n".join(lines))
+
+    def values_as_list(self, quoted_in: bool = False) -> str:
+        values = self._values()
+        if quoted_in:                       # an IN (...) list: unique, strings quoted
+            values = list(dict.fromkeys(values))
+            plain = all(v == "NULL" or _looks_numeric(v) for v in values)
+            if not plain:
+                values = [v if v == "NULL" else "'" + v.replace("'", "''") + "'" for v in values]
+            return "(" + ", ".join(values) + ")"
+        return ", ".join(values)
+
+    def _menu(self, pos) -> None:
+        if not self.selectedIndexes():
+            return
+        menu = QMenu(self)
+        menu.addAction("Copy\tCtrl+C", self.copy_cells)
+        menu.addAction("Copy with column names", lambda: self.copy_cells(headers=True))
+        menu.addSeparator()
+        menu.addAction("Copy as list:  1, 2, 3",
+                       lambda: QApplication.clipboard().setText(self.values_as_list()))
+        menu.addAction("Copy as IN list:  (1, 2, 3)",
+                       lambda: QApplication.clipboard().setText(self.values_as_list(True)))
+        menu.addSeparator()
+        menu.addAction("Insert into editor as list",
+                       lambda: self.insert_requested.emit(self.values_as_list()))
+        menu.addAction("Insert into editor as IN list",
+                       lambda: self.insert_requested.emit(self.values_as_list(True)))
+        menu.exec_(self.viewport().mapToGlobal(pos))
+
 
 # --------------------------------------------------------------------------- #
 #  Main window
 # --------------------------------------------------------------------------- #
-_FONT_MIN, _FONT_MAX, _FONT_DEFAULT = 7, 40, 12
+_FONT_MIN, _FONT_MAX, _FONT_DEFAULT = 7, 40, 12      # editor (A−/A+, Ctrl+Plus/Minus)
+_GRID_MIN, _GRID_MAX, _GRID_DEFAULT = 6.0, 30.0, 9.0   # results grid + tree (Ctrl+wheel there)
 
 _STARTER = (
     "-- Ctrl+Enter runs the statement under the cursor (or selection).\n"
     "-- Ctrl+Shift+Enter runs everything.\n"
-    "-- Zoom: Ctrl+wheel, or Ctrl+Plus / Ctrl+Minus / Ctrl+0 to reset.\n"
+    "-- Editor text size: A-/A+, Ctrl+wheel here, Ctrl+Plus / Ctrl+Minus, Ctrl+0 resets.\n"
     "-- Double-click a database on the left to switch to it (or: USE <database>;)\n"
     "SHOW TABLES;\n"
 )
@@ -260,6 +345,13 @@ class IdeWindow(QMainWindow):
         except (TypeError, ValueError):
             size = _FONT_DEFAULT
         self.font_size = max(_FONT_MIN, min(_FONT_MAX, size))
+        # results grid + database tree have their own size (Ctrl+wheel over the grid);
+        # the first time, keep the look they had when one zoom drove everything
+        try:
+            grid = float(self.settings.value("grid_font_size", round(self.font_size * 0.75, 1)))
+        except (TypeError, ValueError):
+            grid = _GRID_DEFAULT
+        self.grid_size = max(_GRID_MIN, min(_GRID_MAX, grid))
 
         self.setWindowTitle("SQLPad IDE")
         self.resize(1100, 720)
@@ -289,10 +381,10 @@ class IdeWindow(QMainWindow):
         sync.setToolTip("Load new or changed CSV files from the data/ folders")
         sync.triggered.connect(self.sync_databases)
         zoom_out = QAction("A−", self)
-        zoom_out.setToolTip("Zoom out (Ctrl+Minus or Ctrl+wheel)")
+        zoom_out.setToolTip("Smaller editor text (Ctrl+Minus or Ctrl+wheel in the editor)")
         zoom_out.triggered.connect(lambda: self.zoom(-1))
         zoom_in = QAction("A+", self)
-        zoom_in.setToolTip("Zoom in (Ctrl+Plus or Ctrl+wheel); Ctrl+0 resets")
+        zoom_in.setToolTip("Bigger editor text (Ctrl+Plus or Ctrl+wheel in the editor); Ctrl+0 resets. Results: Ctrl+wheel over them")
         zoom_in.triggered.connect(lambda: self.zoom(1))
         translated = QAction("⇄ SQL", self)
         translated.setToolTip("Show the DuckDB SQL this dialect runs for the selection / current statement")
@@ -328,9 +420,11 @@ class IdeWindow(QMainWindow):
         self.highlighter = SqlHighlighter(self.editor.document())
 
         self.table = ResultsTable()
-        self.table.zoom_requested.connect(self.zoom)
+        self.table.zoom_requested.connect(self.zoom_grid)
+        self.table.insert_requested.connect(self.insert_into_editor)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectItems)   # cells; header = column
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setAlternatingRowColors(True)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
 
@@ -374,23 +468,40 @@ class IdeWindow(QMainWindow):
     def zoom_reset(self) -> None:
         self._set_font_size(_FONT_DEFAULT)
 
+    def zoom_grid(self, delta: int) -> None:
+        """Ctrl+wheel over the results: grid and database tree only, not the editor."""
+        size = max(_GRID_MIN, min(_GRID_MAX, self.grid_size + delta))
+        if size != self.grid_size:
+            self.grid_size = size
+            self._apply_grid_font()
+            self.settings.setValue("grid_font_size", size)
+
+    def insert_into_editor(self, text: str) -> None:
+        self.editor.insertPlainText(text)
+        self.editor.setFocus()
+
     def _set_font_size(self, size: int) -> None:
         size = max(_FONT_MIN, min(_FONT_MAX, size))
         if size == self.font_size:
             return
         self.font_size = size
-        self._apply_font()
+        self._apply_editor_font()
         self.settings.setValue("font_size", size)
 
     def _apply_font(self) -> None:
-        """Scale editor, results grid and database tree together."""
+        self._apply_editor_font()
+        self._apply_grid_font()
+
+    def _apply_editor_font(self) -> None:
+        """The editor only: results and the database tree keep their size."""
         editor_font = QFont("Consolas", self.font_size)
         self.editor.setFont(editor_font)
         self.editor.setTabStopDistance(
             len(SqlEditor.INDENT) * QFontMetricsF(editor_font).horizontalAdvance(" "))
 
+    def _apply_grid_font(self) -> None:
         side_font = QFont(self.table.font())
-        side_font.setPointSizeF(max(6.0, round(self.font_size * 0.75, 1)))
+        side_font.setPointSizeF(self.grid_size)
         for widget in (self.table, self.tree):
             widget.setFont(side_font)
         self.table.horizontalHeader().setFont(side_font)
