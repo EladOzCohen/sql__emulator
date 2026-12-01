@@ -19,6 +19,9 @@ def run(q):
             q._fail("ACCEPTED", sql, "should have raised", res)
         elif "internal translation bug" in res.error or (text and text not in res.error):
             q._fail("WRONG-ERROR", sql, res.error.replace("\n", " "), res)
+        if q.my is not None and res.ok is False and q.my_res[1] is None:
+            q._fail("REFUSED-VALID", sql, "server runs it (rolled back there). SQLPad: "
+                    + res.error.replace("\n", " "), res)
         q.expect(check, want)
 
     def silent(sql):

@@ -5,7 +5,7 @@ only memory that travels between computers (personal Claude memory, user skills 
 conversations do not). Last full update: 2026-12-01.
 
 **Starting on a new computer:** (1) "Setting up a computer", (2) "Current state",
-(3) "Next step: verify MySQL mode against a real MySQL 8".
+(3) "MySQL (real server) mode" and "Verifying the emulator against a real MySQL 8".
 
 ## Setting up a computer
 
@@ -19,6 +19,9 @@ conversations do not). Last full update: 2026-12-01.
 - Python may not be on PATH. Typical location:
   `%USERPROFILE%\AppData\Local\anaconda3\python.exe` or `%USERPROFILE%\anaconda3\python.exe`.
 - Then run `<python> tests/run_all.py` (a few minutes). Expected end: `ALL OK`.
+  (Also verified with DuckDB 1.5.6: same results.)
+- Only where MySQL Server 8 is installed: `pymysql` (ask first) plus the settings files
+  described in "MySQL (real server) mode"; never commit them.
 
 ## What this is
 
@@ -29,8 +32,10 @@ plain SQL, see formatted results, no server needed.
   folder-backed databases live in `databases/` (gitignored).
 - **Three interfaces:** native PyQt5 IDE, live `.sql` file watcher, prompt_toolkit REPL.
 - **Databases:** every subfolder of `data/` is a database, every CSV in it a table.
-- **Dialects:** `standard` (DuckDB), `mysql`, `bigquery` (GoogleSQL).
-- It is an **emulator**: SQL text is translated to DuckDB. NOT a real MySQL/BigQuery.
+- **Dialects:** `standard` (DuckDB), `mysql`, `bigquery` (GoogleSQL), and
+  `mysql_server` (a real MySQL 8 server, only where one is installed).
+- `mysql`/`bigquery` are **emulators**: SQL text is translated to DuckDB. NOT a real
+  MySQL/BigQuery. `mysql_server` is the real thing.
 
 ## Current state (2026-12-01)
 
@@ -132,25 +137,52 @@ the audit cannot see.
    All fixed except what "Open problems" lists. The last round of fixes was verified
    by the suites but not attacked again by an independent QA round.
 
-## Next step: verify MySQL mode against a real MySQL 8
+## MySQL (real server) mode — the 100% answer where MySQL is installed (2026-12-01)
 
-Do this on a computer where MySQL Server 8 can be installed (ask the user which version
-they target).
+The user needs to trust every error and every number 100%. An emulator cannot promise
+that, so on a computer with MySQL Server 8 the dialect **`mysql_server`** ("MySQL (real
+server)" in the IDE combo; `-d server`; `ide_mysql.bat`) sends SQL untranslated to the
+real server. Results, errors (`ERROR 1054: ...`), warnings and "n rows affected" are
+MySQL's own (`Result.notes`). Where MySQL is missing it falls back to the emulator with
+a message (IDE) or a clear error (CLI). `mysql` (the emulator) is unchanged.
 
-1. `git pull`, then `python tests/run_all.py` to get a baseline.
-2. A Python driver is needed for QA only (`pymysql` or `mysql-connector-python`; check what
-   is installed, ask before installing). The app itself keeps zero dependencies.
-3. Add a real-server mode to `tests/mysql_qa/harness.py`: load `TABLES` into a scratch
-   database and run every check on both engines. This validates the hand-written
-   expectations, every `expect_error` (does MySQL really reject it?) and every
-   `expect_ok`. Do the same for the manual cases in `tests/compat/cases/`.
-   Where the real server disagrees with a test, the server wins: fix the test.
-   Also re-examine the deliberate refusals and the strict rules against the server.
-4. Then generate many more analyst queries and compare the two engines directly.
-5. Fix what differs, starting with silently wrong values, then false rejections.
-6. Ask the user whether the IDE should also be able to run on the real server (that is
-   the only way to get real MySQL behaviour; an emulator cannot reach 100%).
+- `sqlpad/server.py`: `ServerConnection` (pymysql, imported lazily) quacks like the DuckDB
+  connection; `core` and `catalog` dispatch on `is_mysql_server`. Settings come from
+  `~/.sqlpad_server.cnf` (`[client]` host/user/password; `$SQLPAD_SERVER_CNF` overrides),
+  never from the repo. The account needs to create databases.
+- Databases mirror the catalog: `data/<folder>` -> MySQL database, CSV -> table,
+  `practice` for hand-made tables; same sync/reset rules, own keys in `_state.json`
+  (`server_active`, `server_sources`). Other server databases (sakila, world) are listed;
+  `sqlpad_*` (QA scratch) are hidden.
+- CSV -> MySQL types: DuckDB sniffs; whole numbers INT/BIGINT; decimals DECIMAL sized
+  from the CSV text (`320.00` -> scale 2, at least 10 integer digits); text
+  VARCHAR(255)/TEXT; DATE; DATETIME(6) only with fractions; booleans TINYINT(1).
+- Dates/times are shown as MySQL's own text; binary strings as `0x..` like the client.
+- pymysql is needed only for this mode and for QA; the emulator still needs nothing new.
 
+## Verifying the emulator against a real MySQL 8 (done once on 2026-12-01, 8.0.46)
+
+`SQLPAD_MYSQL=1 python tests/mysql_qa/test_<name>.py` runs every check on SQLPad AND on a
+scratch database (`~/.sqlpad_mysql.cnf`, `[client]` with `database=` of a scratch db
+that gets wiped); the server is the truth. Kinds: WRONG (SQLPad value differs),
+FALSE-REJECT, ACCEPTED-INVALID, BAD-TEST / BAD-EXPECT (the test was wrong), REFUSED-VALID
+(deliberate refusal the server runs), MY-SETUP (not judged). Statements SQLPad refuses
+are rolled back on the server; `SET sql_mode` / `SET NAMES` are undone after running.
+`SQLPAD_MYSQL=1 python tests/compat/vs_server.py [-v]` does the same for manual cases.
+
+First result: analytics, functions, names, smoke and 476/477 manual cases agree with the
+server; no wrong value on analyst queries. Real differences found, not yet fixed:
+- ROUND on DOUBLE / text rounds half away from zero here; MySQL rounds approximate
+  values half to even (`ROUND(2.5e0)` = 2, `ROUND('12.345', 2)` = 12.34). test_adversarial
+  expects 12.35 (BAD-EXPECT).
+- `DATEDIFF(..) - DENSE_RANK() OVER (..)` going negative: MySQL errors (BIGINT UNSIGNED
+  out of range, ranks are unsigned); SQLPad returns a value (gaps-and-islands!).
+- `'0.01' = 0` (MySQL 0, here 1); `CAST(1 - 2 AS UNSIGNED)`; derived table with
+  duplicate column names; USE/FORCE INDEX of a missing index; FK to a missing table.
+- `SET sql_mode = ''` is accepted but ignored (MySQL then allows loose GROUP BY).
+- Bad tests: `GROUP BY user_id` on a table without a PK (2, test_syntax) and
+  `POSITIONAL JOIN` (MySQL reads POSITIONAL as an alias).
+Next for the emulator: fix those, then generate many more analyst queries and compare.
 Use only synthetic or sample data for this: no data received from third parties.
 
 ## Dialect layer (how MySQL / BigQuery work)
@@ -257,8 +289,9 @@ ide.bat          # native PyQt5 IDE (optional arg: a dialect)
 watch.bat        # menu -> live .sql watcher
 repl.bat         # menu -> interactive REPL
 bigquery.bat     # watcher straight in BigQuery mode
+ide_mysql.bat    # IDE straight on the real MySQL server (falls back to the emulator)
 
-python -m sqlpad [-d standard|mysql|bigquery] [--db FILE] <command>
+python -m sqlpad [-d standard|mysql|bigquery|mysql_server] [--db FILE] <command>
 #   ide | watch [file.sql] | repl | run "<sql>" | tables | databases | sync
 #   import <file> <table> [--sheet N]     CSV or Excel
 #   reset <db> [-y]                       rebuild a database from its CSVs
@@ -278,6 +311,7 @@ sqlpad/
   __main__.py   CLI dispatch; --dialect flag + interactive entry menu
   core.py       connect()/connect_ex(), run_statement -> Result, import_file, list_tables
   catalog.py    folder->database mapping, ATTACH, CSV sync, reset, active-db memory
+  server.py     real MySQL server backend (mysql_server dialect), CSV -> MySQL tables
   dialects.py   Dialect dataclass + registry, resolve(), cheat-sheets
   translate.py  SQL text translation toolkit
   render.py     statement splitting (dialect-aware quotes/comments), table output

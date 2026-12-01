@@ -19,11 +19,12 @@ import argparse
 import sys
 
 from . import catalog, core, dialects, render, repl as repl_mod, watch as watch_mod
+from .server import ServerError
 
 
 def _choose_dialect() -> dialects.Dialect:
     """Interactive entry menu (only used when stdin is a real terminal)."""
-    ordered = [dialects.DIALECTS[k] for k in ("standard", "mysql", "bigquery")]
+    ordered = [dialects.DIALECTS[k] for k in ("standard", "mysql", "bigquery", "mysql_server")]
     print("Which SQL dialect do you want to practice?")
     for i, d in enumerate(ordered, start=1):
         print(f"  {i}) {d.title}")
@@ -31,7 +32,7 @@ def _choose_dialect() -> dialects.Dialect:
         choice = input("> ").strip()
     except EOFError:
         choice = ""
-    mapping = {"1": "standard", "2": "mysql", "3": "bigquery"}
+    mapping = {"1": "standard", "2": "mysql", "3": "bigquery", "4": "mysql_server"}
     key = mapping.get(choice, choice or "standard")
     try:
         return dialects.resolve(key)
@@ -52,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sqlpad", description="Local SQL practice with DuckDB.")
     parser.add_argument("--db", default=core.DEFAULT_DB, help="database file (default: practice.duckdb)")
     parser.add_argument("-d", "--dialect", default=None,
-                        help="standard | mysql | bigquery (aliases: duckdb, bq)")
+                        help="standard | mysql | bigquery | mysql_server (aliases: duckdb, bq, server)")
     sub = parser.add_subparsers(dest="cmd")
 
     p_watch = sub.add_parser("watch", help="watch a .sql file and re-run on save")
@@ -124,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
                         print(render.render_table(res.columns, res.rows))
                     else:
                         print("ok")
+                    for note in res.notes:
+                        print(note)
             finally:
                 con.close()
             return 0
@@ -166,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 con.close()
             return 0
-    except ValueError as exc:   # unknown dialect / not a resettable database
+    except (ValueError, ServerError) as exc:   # unknown dialect / not resettable / no MySQL
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

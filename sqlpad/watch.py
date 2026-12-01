@@ -46,6 +46,8 @@ def _print_result(res: core.Result, index: int, total: int) -> None:
         # DDL / DML that returns nothing
         verb = head.split()[0].upper() if head.split() else "OK"
         print(f"  \033[32m✓ {verb} ok\033[0m  \033[90m{res.elapsed_ms:.1f} ms\033[0m")
+    for note in res.notes:
+        print(f"  \033[90m{note}\033[0m")
 
 
 def run_once(con, sql_path: str, dialect: dialects.Dialect | None = None) -> None:

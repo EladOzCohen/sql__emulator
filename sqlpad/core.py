@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import duckdb
@@ -25,6 +25,7 @@ class Result:
     elapsed_ms: float
     error: str | None = None
     translated: str | None = None  # the SQL actually run, if the dialect rewrote it
+    notes: list[str] = field(default_factory=list)  # real MySQL: rows affected, warnings
 
     @property
     def ok(self) -> bool:
@@ -46,6 +47,11 @@ def connect_ex(
     `dialect` (optional) is applied after connecting: session settings, TEMP
     macros and registered functions. All of it is session-only, never persisted.
     """
+    if dialect is not None and dialect.server:
+        from .server import ServerConnection    # real MySQL: raises ServerError if unavailable
+
+        con = ServerConnection()
+        return con, (con.setup() if databases else None)
     con = duckdb.connect(db_path)
     report = catalog.setup(con) if databases else None
     if dialect is not None:
@@ -72,7 +78,10 @@ def run_statement(
     With a `dialect`, the statement is first translated to DuckDB SQL. If the
     translator rejects it or fails, nothing is run: running the untranslated text
     could silently do something else (or, for a DELETE, destroy data).
+    On a real MySQL server connection the statement runs exactly as written.
     """
+    if is_server(con):
+        return con.run(statement)
     sql = statement
     if dialect is not None and dialect.translate is not None:
         try:
@@ -173,6 +182,8 @@ def import_file(
     replace: bool = True,
 ) -> int:
     """Import a CSV or Excel file into a table, dispatching on file extension."""
+    if is_server(con):
+        return con.import_file(path, table, sheet=sheet)
     ext = os.path.splitext(path)[1].lower()
     if ext in _EXCEL_EXT:
         return import_excel(con, path, table, sheet=sheet, replace=replace)
@@ -183,10 +194,19 @@ def import_file(
     )
 
 
+def is_server(con) -> bool:
+    """True for a real MySQL server connection (sqlpad.server.ServerConnection)."""
+    return getattr(con, "is_mysql_server", False)
+
+
 def list_tables(con: duckdb.DuckDBPyConnection) -> list[str]:
+    if is_server(con):
+        return con.list_tables()
     rows = con.execute("SHOW TABLES").fetchall()
     return [r[0] for r in rows]
 
 
 def table_schema(con: duckdb.DuckDBPyConnection, table: str) -> Result:
+    if is_server(con):
+        return con.run(f"DESCRIBE {table}")
     return run_statement(con, f"DESCRIBE {table}")

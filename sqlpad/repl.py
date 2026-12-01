@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 
 from . import catalog, core, dialects, render
+from .server import ServerError
 
 # prompt_toolkit / pygments are part of Anaconda; degrade gracefully if absent.
 try:
@@ -56,6 +57,8 @@ def _print_result(res: core.Result, max_width: int) -> None:
         print(f"\033[90m{res.elapsed_ms:.1f} ms\033[0m")
     else:
         print(f"\033[32m✓ ok\033[0m  \033[90m{res.elapsed_ms:.1f} ms\033[0m")
+    for note in res.notes:
+        print(f"\033[90m{note}\033[0m")
 
 
 def _run_sql(con, sql: str, max_width: int, dialect=None) -> None:
@@ -74,7 +77,7 @@ def _track_db(state: dict) -> None:
         return
     if cur != state["db"]:
         state["db"] = cur
-        catalog.remember_active(cur)
+        catalog.remember_active(cur, state["con"])
 
 
 def print_sync(report: "catalog.SyncReport") -> None:
@@ -180,8 +183,13 @@ def _handle_meta(line: str, state: dict) -> bool:
                 return True
             # reconnect so the previous dialect's TEMP macros are cleared;
             # persisted tables live in the db file and survive.
+            try:
+                new_con = core.connect(state["db_path"], dialect=new)
+            except ServerError as exc:
+                print(f"\033[31m✗ {exc}\033[0m")
+                return True
             con.close()
-            state["con"] = core.connect(state["db_path"], dialect=new)
+            state["con"] = new_con
             state["db"] = catalog.current_database(state["con"])
             state["dialect"] = new
             print(f"\033[32m✓ switched to {new.title}\033[0m "

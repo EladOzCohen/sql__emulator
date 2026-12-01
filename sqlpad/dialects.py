@@ -31,6 +31,7 @@ class Dialect:
     lint: Callable[[object, str], "str | None"] | None = None   # why the source engine rejects it
     cheatsheet: str = ""
     explain_error: Callable[[str], str] | None = None    # add what the engine error means here
+    server: bool = False                                  # runs on a real MySQL server (server.py)
 
     def apply(self, con) -> None:
         """Configure a fresh connection for this dialect (session-only)."""
@@ -142,8 +143,28 @@ _BIGQUERY = Dialect(
 )
 
 
+# --------------------------------------------------------------------------- #
+#  MySQL on a real server — no emulation: every result and error is MySQL's own
+# --------------------------------------------------------------------------- #
+_MYSQL_SERVER = Dialect(
+    key="mysql_server",
+    title="MySQL (real server)",
+    prompt="mysql8> ",
+    scratch="query_mysql.sql",
+    server=True,
+    cheatsheet=(
+        "MySQL (real server): your SQL runs on the MySQL server installed on this\n"
+        "computer, exactly as written. Results and errors are MySQL's own, nothing\n"
+        "is translated or emulated. Errors look like 'ERROR 1054: Unknown column ...'.\n"
+        "\n"
+        "Every data/<folder> is a database (USE shop;), every CSV in it a table.\n"
+        "`practice` holds tables you create by hand. Settings: ~/.sqlpad_server.cnf\n"
+    ),
+)
+
+
 DIALECTS: dict[str, Dialect] = {
-    d.key: d for d in (_STANDARD, _MYSQL, _BIGQUERY)
+    d.key: d for d in (_STANDARD, _MYSQL, _BIGQUERY, _MYSQL_SERVER)
 }
 
 # friendly aliases accepted on the command line / menu
@@ -156,6 +177,11 @@ _ALIASES = {
     "bq": "bigquery",
     "google": "bigquery",
     "googlesql": "bigquery",
+    "server": "mysql_server",
+    "real": "mysql_server",
+    "mysql8": "mysql_server",
+    "mysql-server": "mysql_server",
+    "mysqlserver": "mysql_server",
 }
 
 DEFAULT_DIALECT = "standard"
@@ -170,6 +196,6 @@ def resolve(key: str | None) -> Dialect:
     if norm not in DIALECTS:
         raise ValueError(
             f"unknown dialect '{key}'. choose: "
-            + ", ".join(DIALECTS) + " (or aliases: bq, duckdb, my)"
+            + ", ".join(DIALECTS) + " (or aliases: bq, duckdb, my, server)"
         )
     return DIALECTS[norm]

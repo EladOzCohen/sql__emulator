@@ -24,6 +24,16 @@ sys.path.insert(0, os.environ.get("SQLPAD_SRC") or ROOT)  # SQLPAD_SRC: test ano
 
 from sqlpad import core, dialects  # noqa: E402
 
+# Real-server mode: SQLPAD_MYSQL=<option file> (or 1 for ~/.sqlpad_mysql.cnf, a [client]
+# section with host/user/password/database of a scratch database). Every check then runs on
+# MySQL too and the SERVER is the truth; the hand-written expectations are only cross-checked.
+# Needs pymysql (QA only; the app itself never imports it). The scratch database is wiped.
+MYSQL_CNF = os.environ.get("SQLPAD_MYSQL", "")
+if MYSQL_CNF == "1":
+    MYSQL_CNF = os.path.join(os.path.expanduser("~"), ".sqlpad_mysql.cnf")
+# server errors about the QA account or a table only SQLPad's side has: not judged
+_SETUP_ERRORS = {1044, 1045, 1142, 1146, 1227, 1370}
+
 # Ties, NULLs, orphans, users without rows, mixed-case text, Hebrew, month edges.
 TABLES = {
     "users": (
@@ -73,6 +83,25 @@ def _sqlite() -> sqlite3.Connection:
     return con
 
 
+def _mysql():
+    """Connect to the scratch database, wipe it and load TABLES."""
+    import pymysql
+
+    con = pymysql.connect(read_default_file=MYSQL_CNF, charset="utf8mb4", autocommit=True)
+    with con.cursor() as cur:
+        cur.execute("SET FOREIGN_KEY_CHECKS = 0")
+        cur.execute("SELECT table_name, table_type FROM information_schema.tables "
+                    "WHERE table_schema = DATABASE()")
+        for name, kind in cur.fetchall():
+            cur.execute(f"DROP {'VIEW' if kind == 'VIEW' else 'TABLE'} `{name}`")
+        cur.execute("SET FOREIGN_KEY_CHECKS = 1")
+        for name, (cols, rows) in TABLES.items():
+            cols = cols.replace("VARCHAR", "VARCHAR(255)").replace("TIMESTAMP", "DATETIME")
+            cur.execute(f"CREATE TABLE {name} ({cols})")
+            cur.executemany(f"INSERT INTO {name} VALUES ({', '.join(['%s'] * len(rows[0]))})", rows)
+    return con
+
+
 def norm(value):
     if value is None:
         return None
@@ -89,6 +118,12 @@ def norm(value):
             return round(float(value), 4) if value.strip()[:1] in "-0123456789." else value
         except ValueError:
             return value
+    if isinstance(value, dt.timedelta):              # MySQL TIME (SQLPad shows TIME as text)
+        secs = int(value.total_seconds())
+        sign, secs = ("-" if secs < 0 else ""), abs(secs)
+        return f"{sign}{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
+    if isinstance(value, (bytes, bytearray)):
+        return value.decode("utf-8", "replace")
     return str(value)
 
 
@@ -104,11 +139,66 @@ class QA:
             self.con.execute(f"CREATE TABLE {name} ({cols})")
             self.con.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(rows[0]))})", rows)
         self.lite = _sqlite()
+        self.my = _mysql() if MYSQL_CNF else None
+        self.my_res = (None, None)          # (rows, (code, message)) of the last statement
         self.total = 0
         self.failures: list[str] = []
 
     def run_sql(self, sql):
-        return core.run_statement(self.con, sql.strip().rstrip(";"), self.dialect)
+        sql = sql.strip().rstrip(";")
+        res = core.run_statement(self.con, sql, self.dialect)
+        if self.my is not None:             # same statement on both, so DDL/DML state stays in step
+            self.my_res = self._my_run(sql, keep=res.ok)
+        return res
+
+    def _my_run(self, sql, keep=True):
+        """keep=False: SQLPad refused it, so roll the server back too (DML; DDL commits anyway)."""
+        import pymysql
+
+        try:
+            with self.my.cursor() as cur:
+                cur.execute("BEGIN")
+                try:
+                    cur.execute(sql)
+                    return (list(cur.fetchall()) if cur.description else None), None
+                finally:
+                    cur.execute("COMMIT" if keep else "ROLLBACK")
+                    low = sql.lower()
+                    if "sql_mode" in low or "names" in low:   # SQLPad keeps MySQL 8 defaults
+                        cur.execute("SET SESSION sql_mode = DEFAULT")
+                        cur.execute("SET NAMES utf8mb4")
+        except pymysql.MySQLError as exc:
+            code = exc.args[0] if exc.args and isinstance(exc.args[0], int) else 0
+            return None, (code, str(exc.args[-1]) if exc.args else str(exc))
+
+    def _server(self, sql, res, want, ordered, error=False):
+        """Real-server mode: judge SQLPad against MySQL, then the test against MySQL."""
+        rows, err = self.my_res
+        if err and err[0] in _SETUP_ERRORS:
+            self._fail("MY-SETUP", sql, f"server {err[0]}: {err[1]}", res)
+            return
+        if err:
+            if res.ok:
+                self._fail("ACCEPTED-INVALID", sql, f"server {err[0]}: {err[1]}", res)
+            elif not error:
+                self._fail("BAD-TEST", sql, f"both reject, test expects success. server {err[0]}: {err[1]}", res)
+            return
+        if not res.ok:
+            self._fail("FALSE-REJECT", sql, "server accepts. SQLPad: " + res.error.replace("\n", " "), res)
+            return
+        if rows is None and not error and want is None:
+            return                          # DDL/DML: no result set (DuckDB returns a Count row)
+        server, got = _rows(rows or []), _rows(res.rows)
+        if not ordered:
+            server, got = sorted(server, key=repr), sorted(got, key=repr)
+        if got != server:
+            self._fail("WRONG", sql, f"got    {got}\n      server {server}", res)
+        if error:
+            self._fail("BAD-TEST", sql, "test expects an error, but the server accepts it", res)
+        elif want is not None:
+            want = _rows(want) if ordered else sorted(_rows(want), key=repr)
+            if want != server:
+                self._fail("BAD-EXPECT", sql, f"test wants {want}\n      server     {server}", res)
 
     def _fail(self, kind, sql, detail, res=None):
         ran = ""
@@ -127,6 +217,9 @@ class QA:
     def oracle(self, sql, sqlite_sql=None, ordered=True):
         """ordered=False when the query has no ORDER BY that fixes the row order."""
         self.total += 1
+        if self.my is not None:
+            self._server(sql, self.run_sql(sql), None, ordered)
+            return
         try:
             want = self.lite.execute((sqlite_sql or sql).strip().rstrip(";")).fetchall()
         except sqlite3.Error as exc:
@@ -141,6 +234,9 @@ class QA:
     def expect(self, sql, rows, ordered=True):
         self.total += 1
         res = self.run_sql(sql)
+        if self.my is not None:
+            self._server(sql, res, rows, ordered)
+            return
         if not res.ok:
             self._fail("ERROR", sql, res.error.replace("\n", " "), res)
             return
@@ -149,12 +245,18 @@ class QA:
     def expect_ok(self, sql):
         self.total += 1
         res = self.run_sql(sql)
+        if self.my is not None:             # the server also gives the values to compare
+            self._server(sql, res, None, ordered=False)
+            return
         if not res.ok:
             self._fail("ERROR", sql, res.error.replace("\n", " "), res)
 
     def expect_error(self, sql):
         self.total += 1
         res = self.run_sql(sql)
+        if self.my is not None:
+            self._server(sql, res, None, ordered=False, error=True)
+            return
         if res.ok:
             self._fail("ACCEPTED-INVALID", sql, "real MySQL rejects this", res)
 
@@ -168,5 +270,9 @@ def main(run) -> None:
     run(qa)
     for failure in qa.failures:
         print(failure, flush=True)
+    if qa.my is not None:
+        from collections import Counter
+        kinds = Counter(f.split(":", 1)[0] for f in qa.failures)
+        print("vs MySQL server:", ", ".join(f"{k}={n}" for k, n in sorted(kinds.items())) or "all agree")
     print(f"checks={qa.total} failures={len(qa.failures)}")
     raise SystemExit(1 if qa.failures else 0)

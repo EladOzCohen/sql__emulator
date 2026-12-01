@@ -23,6 +23,8 @@ def iter_statements(sql: str, dialect: str = "standard"):
     i = 0
     n = len(sql)
     quote: str | None = None          # current string/identifier delimiter
+    if dialect == "mysql_server":           # same lexical rules as MySQL
+        dialect = "mysql"
     backslash = dialect in ("mysql", "bigquery")    # 'it\'s' and # comments
     has_code = False                  # a piece holding only comments is not a statement
     in_line_comment = False

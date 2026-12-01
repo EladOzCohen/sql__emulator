@@ -36,10 +36,30 @@ In the REPL, `.dialect` shows the current cheat-sheet and `.dialect bigquery`
 switches on the fly. The compatibility macros are session-only (`TEMP`), so
 switching never pollutes your saved tables or the other dialect.
 
-> **Honest scope:** this is local *syntax practice*, not a real MySQL/BigQuery
-> server (those can't run without installing/connecting to them). ~90% of what
-> you'd practice runs unchanged; the handful of parser-level differences are
-> listed per dialect below so you learn the exact translation.
+> **Honest scope:** the MySQL and BigQuery dialects are *emulators* running on
+> DuckDB, not real servers. They are heavily tested, but an emulator can never
+> promise to match the real engine in every corner case.
+
+### MySQL (real server) — when MySQL is installed
+
+On a computer where **MySQL Server 8** is installed, pick **"MySQL (real server)"**
+in the IDE (or double-click `ide_mysql.bat`, or `sqlpad -d server ...`). Your SQL
+then runs on that real MySQL, exactly as written: every result, error
+(`ERROR 1054: Unknown column ...`), warning and "rows affected" is MySQL's own.
+Your `data/` folders are loaded into it as databases (`USE shop;`), and `practice`
+holds tables you create by hand.
+
+One-time setup: `python -m pip install pymysql`, and a settings file
+`%USERPROFILE%\.sqlpad_server.cnf` (kept outside the project, never committed):
+
+```
+[client]
+host=localhost
+user=<a MySQL user that may create databases>
+password=<its password>
+```
+
+Without MySQL, the IDE says so and starts with the emulator instead.
 
 ---
 

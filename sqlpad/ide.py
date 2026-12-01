@@ -15,6 +15,7 @@ import os
 import re
 
 from . import catalog, core, dialects, render
+from .server import ServerError
 
 try:
     from PyQt5.QtCore import QSettings, Qt, QUrl, pyqtSignal
@@ -240,7 +241,13 @@ class IdeWindow(QMainWindow):
         super().__init__()
         self.db_path = db_path
         self.dialect = dialect
-        self.con, report = core.connect_ex(db_path, dialect=dialect)
+        self.startup_problem = None
+        try:
+            self.con, report = core.connect_ex(db_path, dialect=dialect)
+        except ServerError as exc:          # no MySQL here: fall back to the emulator
+            self.startup_problem = str(exc)
+            dialect = self.dialect = dialects.resolve("mysql")
+            self.con, report = core.connect_ex(db_path, dialect=dialect)
         self.active_db = catalog.current_database(self.con)
         self.current_file: str | None = None
         self.last_result: tuple[list[str], list] | None = None
@@ -300,10 +307,10 @@ class IdeWindow(QMainWindow):
 
         tb.addWidget(QLabel(" Dialect: "))
         self.dialect_combo = QComboBox()
-        for key in ("standard", "mysql", "bigquery"):
+        keys = ["standard", "mysql", "bigquery", "mysql_server"]
+        for key in keys:
             self.dialect_combo.addItem(dialects.DIALECTS[key].title, key)
-        self.dialect_combo.setCurrentIndex(
-            ["standard", "mysql", "bigquery"].index(self.dialect.key))
+        self.dialect_combo.setCurrentIndex(keys.index(self.dialect.key))
         self.dialect_combo.currentIndexChanged.connect(self.on_dialect_changed)
         tb.addWidget(self.dialect_combo)
 
@@ -453,14 +460,15 @@ class IdeWindow(QMainWindow):
                 return
             if res.has_rows:
                 last = res
+        notes = "".join(f"\n{n}" for n in res.notes)   # real MySQL: rows affected, warnings
         if last is not None:
             self._show_result(last.columns, last.rows)
             self.last_result = (last.columns, last.rows)
-            self.set_status(f"{len(last.rows)} rows · {total_ms:.1f} ms")
+            self.set_status(f"{len(last.rows)} rows · {total_ms:.1f} ms{notes}")
         else:
             self._clear_table()
             self.last_result = None
-            self.set_status(f"OK · {total_ms:.1f} ms")
+            self.set_status(f"OK · {total_ms:.1f} ms{notes}")
         self._after_execute()
 
     def _show_result(self, columns, rows, cap: int = 10000) -> None:
@@ -499,7 +507,7 @@ class IdeWindow(QMainWindow):
             return
         if cur != self.active_db:
             self.active_db = cur
-            catalog.remember_active(cur)
+            catalog.remember_active(cur, self.con)
             self._update_db_label()
 
     def _update_db_label(self) -> None:
@@ -559,8 +567,10 @@ class IdeWindow(QMainWindow):
                 if t_item.data(0, _ROLE)[1:4] in expanded:
                     t_item.setExpanded(True)
 
-    @staticmethod
-    def _qualified(db: str, schema: str, table: str) -> str:
+    def _qualified(self, db: str, schema: str, table: str) -> str:
+        if core.is_server(self.con):
+            from .server import mq
+            return f"{mq(db)}.{mq(table)}"
         return f"{catalog.qi(db)}.{catalog.qi(schema)}.{catalog.qi(table)}"
 
     def on_tree_double(self, item, _column: int = 0) -> None:
@@ -649,10 +659,18 @@ class IdeWindow(QMainWindow):
         key = self.dialect_combo.itemData(index)
         new = dialects.resolve(key)
         try:
+            new_con = core.connect(self.db_path, dialect=new)
+        except ServerError as exc:
+            QMessageBox.warning(self, "MySQL (real server)", str(exc))
+            self.dialect_combo.blockSignals(True)
+            self.dialect_combo.setCurrentIndex(self.dialect_combo.findData(self.dialect.key))
+            self.dialect_combo.blockSignals(False)
+            return
+        try:
             self.con.close()
         except Exception:  # noqa: BLE001
             pass
-        self.con = core.connect(self.db_path, dialect=new)
+        self.con = new_con
         self.dialect = new
         self.active_db = catalog.current_database(self.con)
         self._update_db_label()
@@ -725,5 +743,8 @@ def run_ide(db_path: str = core.DEFAULT_DB,
     app.setStyleSheet(_QSS)
     win = IdeWindow(db_path, dial)
     win.show()
+    if win.startup_problem:
+        QMessageBox.warning(win, "MySQL (real server)",
+                            win.startup_problem + "\n\nStarted with the MySQL emulator instead.")
     app.exec_()
     return 0

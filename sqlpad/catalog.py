@@ -84,11 +84,17 @@ def save_state(state: dict) -> None:
         pass  # remembering is a convenience, never fatal
 
 
-def remember_active(name: str) -> None:
+def remember_active(name: str, con=None) -> None:
+    """Remember the active database; a real MySQL connection keeps its own entry."""
+    key = "server_active" if _server(con) else "active"
     state = load_state()
-    if state.get("active") != name:
-        state["active"] = name
+    if state.get(key) != name:
+        state[key] = name
         save_state(state)
+
+
+def _server(con) -> bool:
+    return getattr(con, "is_mysql_server", False)
 
 
 # --------------------------------------------------------------------------- #
@@ -121,6 +127,8 @@ class SyncReport:
 
 
 def current_database(con) -> str:
+    if _server(con):
+        return con.current_database()
     return con.execute("select current_database()").fetchone()[0]
 
 
@@ -153,6 +161,8 @@ def _csv_files(folder: Path) -> list[Path]:
 
 def list_databases(con) -> list[DbInfo]:
     """All user databases currently attached, default first then by name."""
+    if _server(con):
+        return con.list_databases()
     folders = folder_databases()
     dbdir = databases_dir().resolve()
     rows = con.execute(
@@ -167,6 +177,8 @@ def list_databases(con) -> list[DbInfo]:
 
 
 def default_database(con) -> str:
+    if _server(con):
+        return con.default_database()
     for info in list_databases(con):
         if info.is_default:
             return info.name
@@ -175,6 +187,8 @@ def default_database(con) -> str:
 
 def describe_all(con) -> dict[str, list[tuple[str, str, list[tuple[str, str]]]]]:
     """{database: [(schema, table, [(column, type), ...]), ...]} for the browser."""
+    if _server(con):
+        return con.describe_all()
     result: dict[str, list] = {info.name: [] for info in list_databases(con)}
     rows = con.execute(
         "select table_catalog, table_schema, table_name, column_name, data_type "
@@ -221,6 +235,8 @@ def _load_csv(con, db: str, table: str, path: Path) -> None:
 
 def sync(con, report: SyncReport | None = None) -> SyncReport:
     """Attach any new folder-databases and load new/changed CSVs. Idempotent."""
+    if _server(con):
+        return con.sync(report)
     report = report or SyncReport()
     state = load_state()
     sources = state.setdefault("sources", {})
@@ -263,6 +279,8 @@ def sync(con, report: SyncReport | None = None) -> SyncReport:
 
 def setup(con) -> SyncReport:
     """Run on every connect: sync, then restore the last active database."""
+    if _server(con):
+        return con.setup()
     try:
         report = sync(con)
     except Exception as exc:  # noqa: BLE001 - never block startup on this
@@ -278,6 +296,8 @@ def setup(con) -> SyncReport:
 
 def use(con, name: str) -> None:
     """Switch the active database (same as `USE name;`) and remember it."""
+    if _server(con):
+        return con.use(name)
     known = {info.name.lower(): info.name for info in list_databases(con)}
     real = known.get(name.lower())
     if real is None:
@@ -289,6 +309,8 @@ def use(con, name: str) -> None:
 
 def reset(con, name: str) -> SyncReport:
     """Rebuild a folder-backed database from its CSVs, discarding all changes."""
+    if _server(con):
+        return con.reset(name)
     folders = folder_databases()
     if name not in folders:
         raise ValueError(f"'{name}' is not built from a data/ folder, cannot reset")
