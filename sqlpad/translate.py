@@ -381,6 +381,8 @@ def primary_start(toks: list[Tok], end: int) -> int:
                 depth -= 1
                 if depth == 0:
                     p = prev_sig(toks, k)
+                    if p >= 0 and toks[p].is_word("OVER", "FILTER"):
+                        return primary_start(toks, p)        # fn(...) OVER (...)
                     if p >= 0 and toks[p].kind == WORD and toks[p].upper not in _NOT_FUNCTIONS:
                         return _chain_start(toks, p)
                     return k
@@ -398,6 +400,9 @@ def primary_start(toks: list[Tok], end: int) -> int:
     if t.kind in (NUM, STR):
         return j
     if t.kind == WORD:
+        p = prev_sig(toks, j)
+        if p >= 0 and toks[p].is_word("OVER"):
+            return primary_start(toks, p)                    # fn(...) OVER window_name
         return _chain_start(toks, j)
     return -1
 

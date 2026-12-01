@@ -90,6 +90,8 @@ _MYSQL = Dialect(
         "  '1' + 1 (text in arithmetic), CAST(x AS UNSIGNED / YEAR), mixed text/number IN/BETWEEN,\n"
         "  zero dates (0000-00-00), AUTO_INCREMENT / ENGINE= in CREATE TABLE, CREATE DATABASE.\n"
         "  TIME values can exceed 24h in MySQL, so TIME results are text ('HH:MM:SS').\n"
+        "  '/' and AVG show full precision (MySQL shows 4 extra digits): use ROUND(x, 4).\n"
+        "  Text passed to ABS / FLOOR / CEIL / SIGN is an error (MySQL converts it).\n"
     ),
 )
 

@@ -711,13 +711,19 @@ POST_RULES: list = [xg_unwrap]
 # --------------------------------------------------------------------------- #
 #  Macros
 # --------------------------------------------------------------------------- #
-def _dual(params, s_fn, b_fn, typed):
-    """Typed macro overloads: (s VARCHAR, ..) -> STRING UDF, (s BLOB, ..) -> BYTES UDF."""
-    names = ", ".join(params)
+def _dual(params, s_fn, b_fn, typed, defaults=()):
+    """One body, STRING or BYTES UDF chosen by typeof(s).
 
-    def sig(t):
-        return ", ".join(f"{p} {t}" if p in typed else p for p in params)
-    return (f"({sig('VARCHAR')}) AS {s_fn}({names}), ({sig('BLOB')}) AS {b_fn}({names})")
+    No typed overloads: with an aggregate argument DuckDB picks the wrong one.
+    `typed` are the parameters that have the same STRING/BYTES type as s;
+    `defaults` are extra arguments as (text, is_string_or_bytes).
+    """
+    def call(fn, t):
+        args = [f"CAST({p} AS {t})" if p in typed else p for p in params]
+        args += [f"CAST({v} AS {t})" if same else v for v, same in defaults]
+        return f"cast_to_type({fn}({', '.join(args)}), s)"
+    return (f"({', '.join(params)}) AS CASE WHEN typeof(s) = 'BLOB' THEN {call(b_fn, 'BLOB')} "
+            f"ELSE {call(s_fn, 'VARCHAR')} END")
 
 
 def _macro(name, *defs):
@@ -741,7 +747,8 @@ PRELUDE: list[str] = [
     _macro("regexp_replace", "(s, p, r) AS _bqs_rx_replace(s, p, r)"),
     # --- splitting / simple helpers -----------------------------------------
     _macro("split", "(s) AS string_split(s, ',')", "(s, d) AS string_split(s, d)"),
-    _macro("byte_length", "(x VARCHAR) AS strlen(x)", "(x BLOB) AS octet_length(x)"),
+    _macro("byte_length", "(x) AS CASE WHEN typeof(x) = 'BLOB' "
+           "THEN octet_length(TRY_CAST(x AS BLOB)) ELSE strlen(CAST(x AS VARCHAR)) END"),
     _macro("chr", "(n) AS _bqs_chr(n)"),
     _macro("unicode", "(s) AS _bqs_unicode(s)"),
     _macro("initcap", "(s) AS _bqs_initcap(s, NULL)", "(s, d) AS _bqs_initcap(s, d)"),
@@ -755,15 +762,15 @@ PRELUDE: list[str] = [
     _macro('"right"', _dual(["s", "n"], "_bqs_right_s", "_bqs_right_b", {"s"})),
     _macro("reverse", _dual(["s"], "_bqs_reverse_s", "_bqs_reverse_b", {"s"})),
     _macro("lpad", _dual(["s", "n", "p"], "_bqs_lpad_s", "_bqs_lpad_b", {"s", "p"}),
-           "(s VARCHAR, n) AS _bqs_lpad_s(s, n, ' ')"),
+           _dual(["s", "n"], "_bqs_lpad_s", "_bqs_lpad_b", {"s"}, [("' '", True)])),
     _macro("rpad", _dual(["s", "n", "p"], "_bqs_rpad_s", "_bqs_rpad_b", {"s", "p"}),
-           "(s VARCHAR, n) AS _bqs_rpad_s(s, n, ' ')"),
+           _dual(["s", "n"], "_bqs_rpad_s", "_bqs_rpad_b", {"s"}, [("' '", True)])),
     _macro("trim", _dual(["s", "c"], "_bqs_trim_s", "_bqs_trim_b", {"s", "c"}),
-           "(s VARCHAR) AS _bqs_trim_s(s, NULL)"),
+           _dual(["s"], "_bqs_trim_s", "_bqs_trim_b", {"s"}, [("NULL", True)])),
     _macro("ltrim", _dual(["s", "c"], "_bqs_ltrim_s", "_bqs_ltrim_b", {"s", "c"}),
-           "(s VARCHAR) AS _bqs_ltrim_s(s, NULL)"),
+           _dual(["s"], "_bqs_ltrim_s", "_bqs_ltrim_b", {"s"}, [("NULL", True)])),
     _macro("rtrim", _dual(["s", "c"], "_bqs_rtrim_s", "_bqs_rtrim_b", {"s", "c"}),
-           "(s VARCHAR) AS _bqs_rtrim_s(s, NULL)"),
+           _dual(["s"], "_bqs_rtrim_s", "_bqs_rtrim_b", {"s"}, [("NULL", True)])),
     _macro("instr",
            "(s, sub, pos, occ) AS CASE WHEN typeof(s) = 'BLOB' THEN _bqs_instr_b(CAST(s AS BLOB), CAST(sub AS BLOB), pos, occ) "
            "ELSE _bqs_instr_s(CAST(s AS VARCHAR), CAST(sub AS VARCHAR), pos, occ) END",

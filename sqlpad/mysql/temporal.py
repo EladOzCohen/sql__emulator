@@ -1489,16 +1489,18 @@ HANDLERS = {
     "STR_TO_DATE": _h_str_to_date, "GET_FORMAT": _h_get_format, "EXTRACT": _h_extract,
 }
 
+# the argument as a DATETIME, whatever its type (one untyped body: see numeric.py)
+_AS_TS = ("(CASE WHEN typeof(d) = 'VARCHAR' THEN _my_timestamp(CAST(d AS VARCHAR)) "
+          "ELSE TRY_CAST(d AS TIMESTAMP) END + i)")
+
 PRELUDE += [
-    # typed overloads: DATE stays DATE for date units, DATETIME stays DATETIME
-    "CREATE OR REPLACE TEMP MACRO _my_dadd_d(d DATE, i INTERVAL) AS CAST(d + i AS DATE), "
-    "(d TIMESTAMP, i INTERVAL) AS d + i, "
-    "(d TIMESTAMPTZ, i INTERVAL) AS CAST(d AS TIMESTAMP) + i, "
-    "(d VARCHAR, i INTERVAL) AS CAST(_my_timestamp(d) + i AS TIMESTAMP)",
-    "CREATE OR REPLACE TEMP MACRO _my_dadd_t(d DATE, i INTERVAL) AS CAST(d AS TIMESTAMP) + i, "
-    "(d TIMESTAMP, i INTERVAL) AS d + i, "
-    "(d TIMESTAMPTZ, i INTERVAL) AS CAST(d AS TIMESTAMP) + i, "
-    "(d VARCHAR, i INTERVAL) AS CAST(_my_timestamp(d) + i AS TIMESTAMP)",
+    # day-or-larger units: DATE stays DATE, DATETIME stays DATETIME, text stays text
+    "CREATE OR REPLACE TEMP MACRO _my_dadd_d(d, i) AS CASE WHEN typeof(d) = 'VARCHAR' "
+    "THEN cast_to_type(CASE WHEN length(CAST(d AS VARCHAR)) <= 10 "
+    f"THEN CAST(TRY_CAST({_AS_TS} AS DATE) AS VARCHAR) ELSE CAST({_AS_TS} AS VARCHAR) END, d) "
+    f"ELSE cast_to_type({_AS_TS}, d) END",
+    # time units always give a DATETIME
+    f"CREATE OR REPLACE TEMP MACRO _my_dadd_t(d, i) AS {_AS_TS}",
 ]
 
 

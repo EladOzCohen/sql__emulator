@@ -729,7 +729,28 @@ def _h_sign(args):
     return f"(CASE WHEN isnan(CAST({x} AS DOUBLE)) THEN CAST({x} AS DOUBLE) ELSE sign({x}) END)"
 
 
+_HAS_AGG = re.compile(
+    r"\b(sum|count|count_if|countif|avg|min|max|any_value|array_agg|string_agg)\s*\(|\bover\b", re.I)
+
+
+def _safe_op(template: str, arity: int):
+    """SAFE_ADD & co: TRY() turns overflow into NULL, but DuckDB rejects aggregates
+    and windows inside TRY, so around those the plain operation is used."""
+    def handler(args):
+        if len(args) != arity:
+            return None
+        expr = template.format(*[f"({a.text})" for a in args])
+        if any(_HAS_AGG.search(a.text) for a in args):
+            return f"({expr})"
+        return f"TRY({expr})"
+    return handler
+
+
 HANDLERS: dict = {
+    "SAFE_ADD": _safe_op("{0} + {1}", 2),
+    "SAFE_SUBTRACT": _safe_op("{0} - {1}", 2),
+    "SAFE_MULTIPLY": _safe_op("{0} * {1}", 2),
+    "SAFE_NEGATE": _safe_op("-{0}", 1),
     "CAST": _h_cast,
     "SAFE_CAST": _h_safe_cast,
     "ROUND": _h_round,

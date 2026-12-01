@@ -7,9 +7,8 @@ How MySQL differs from DuckDB, and what is done about it:
   *shadow* the DuckDB operators: every operand goes through `_mn_n`, which
   converts text (MySQL prefix parsing), BOOLEAN and BLOB operands and leaves
   every other type (numbers, dates, intervals ...) untouched.
-* `/` returns an exact DECIMAL with scale = dividend scale + 4 for integer
-  dividends (`6/4` = 1.5000, `1/3` = 0.3333); a DECIMAL dividend gets the same
-  digits but as a DOUBLE; a DOUBLE operand gives an ordinary DOUBLE.
+* `/` is DuckDB's own: a full-precision DOUBLE (MySQL *displays* 4 extra decimals,
+  `1/3` = 0.3333; here you see 0.333333...). Emulating that is not worth the risk.
 * `DIV` (integer division, truncating), infix `MOD`, bit-xor `^` (DuckDB's `^`
   is power) are token rewrites.
 * Math functions return NULL where MySQL does (SQRT(-1), LN(0), ACOS(2) ...).
@@ -49,28 +48,6 @@ def blob_to_int(b):
     if b is None:
         return None
     return int.from_bytes(bytes(b), "big")
-
-
-def div4(a, b):
-    """Exact int / exact -> DECIMAL(38,4), half away from zero."""
-    if a is None or b is None:
-        return None
-    d = Decimal(b)
-    if d == 0:
-        return None
-    return _BIG.divide(Decimal(a), d).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP, context=_BIG)
-
-
-def divd(a, b):
-    """DECIMAL dividend: scale = dividend scale + 4, returned as DOUBLE."""
-    if a is None or b is None:
-        return None
-    da, db = Decimal(a), Decimal(b)
-    if db == 0:
-        return None
-    scale = max(0, -da.as_tuple().exponent) + 4
-    q = _BIG.divide(da, db).quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP, context=_BIG)
-    return float(q)
 
 
 def truncate(x, d):
@@ -177,8 +154,6 @@ def register(con) -> None:
     u("_mn_re", lambda x, d=0: None if x is None else round(x, int(d or 0)), [D, B], D)
     u("_mn_num", str_to_double, [V], D)
     u("_mn_blobint", blob_to_int, [H.T.BLOB], B)
-    u("_mn_div4", div4, [V, V], H.T.DuckDBPyType("DECIMAL(38,4)"))
-    u("_mn_divd", divd, [V, V], D)
     u("_mn_trunc", truncate, [V, B], D)
     u("_mn_log", log_base, [D, D], D)
     u("_mn_crc32", crc32, [V], B)
@@ -196,76 +171,56 @@ def _m(name: str, *overloads: str) -> str:
     return f"CREATE OR REPLACE TEMP MACRO {name}" + ", ".join(overloads)
 
 
+# NEVER give a macro typed overloads ("(x VARCHAR) AS ..., (x) AS ..."): with an
+# aggregate or window argument DuckDB picks the wrong one and silently returns wrong
+# numbers (SUM(x) / 2 once gave 0.5). Dispatch inside one body with typeof() and
+# cast_to_type() instead; tests/compat/differential.py guards this.
 PRELUDE: list[str] = [
-    # operand conversion: text -> DOUBLE, BOOLEAN -> INTEGER, BLOB -> integer, rest unchanged
-    # (chained single-typed macros: a bare NULL must not match several typed overloads)
-    _m("_mn_nv", "(x VARCHAR) AS _mn_num(x)", "(x) AS x"),
-    _m("_mn_nb", "(x BOOLEAN) AS CAST(x AS INTEGER)", "(x) AS x"),
-    # (BLOB -> integer overload removed: a typed BLOB overload makes DuckDB fail to bind
-    #  aggregate / window arguments, e.g. SUM(n) / COUNT(*))
-    _m("_mn_nx", "(x) AS x"),
-    _m("_mn_n", "(x) AS _mn_nx(_mn_nb(_mn_nv(x)))"),
-]
-
-# + - *  (the original DuckDB operator stays reachable as system.main."+")
-# DISABLED: macros named + - * % break any operand that is an aggregate or window
-# call (SUM(x) + 1, n + LAG(n) OVER w fail with "INTEGER -> BLOB"). Known gap: MySQL
-# converts text to numbers in arithmetic ('10' + 5 = 15); DuckDB rejects it.
-for _op in ():
-    _sig = [f'(a, b) AS system.main."{_op}"(_mn_n(a), _mn_n(b))']
-    if _op in "+-":
-        _sig.insert(0, f'(a) AS system.main."{_op}"(_mn_n(a))')
-    PRELUDE.append(f'CREATE OR REPLACE TEMP MACRO "{_op}"' + ", ".join(_sig))
-
-_EXACT = r"^(DECIMAL\(|U?(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT)$)"
-PRELUDE += [
-    # exact division: integer / integer -> DECIMAL(38,4); any other exact operands (DECIMAL
-    # involved) -> the same digits as MySQL (dividend scale + 4) but as a DOUBLE;
-    # DOUBLE (or anything else) -> DuckDB's division (x/0 is NULL, see ieee_floating_point_ops)
-    _m("_mn_d",
-       "(a BIGINT, b BIGINT) AS _mn_div4(CAST(a AS VARCHAR), CAST(b AS VARCHAR))",
-       "(a, b) AS CASE WHEN regexp_matches(typeof(a), '" + _EXACT + "') "
-       "AND regexp_matches(typeof(b), '" + _EXACT + "') "
-       "THEN _mn_divd(CAST(a AS VARCHAR), CAST(b AS VARCHAR)) "
-       'ELSE system.main."/"(a, b) END'),
-    _m('"/"', "(a, b) AS _mn_d(_mn_n(a), _mn_n(b))"),
+    _m("_mn_n", "(x) AS x"),
+    # `/` is DuckDB's own division (DOUBLE result, x/0 is NULL: ieee_floating_point_ops)
     # DIV (rewritten to //): integer division truncating toward zero, BIGINT result
-    _m("_mn_i",
-       '(a BIGINT, b BIGINT) AS system.main."//"(a, b)',
-       "(a, b) AS CAST(system.main.trunc(system.main.\"/\"(CAST(a AS DOUBLE), CAST(b AS DOUBLE))) AS BIGINT)"),
-    _m('"//"', "(a, b) AS _mn_i(_mn_n(a), _mn_n(b))"),
+    _m('"//"', '(a, b) AS CAST(system.main.trunc(system.main."/"('
+               'CAST(a AS DOUBLE), CAST(b AS DOUBLE))) AS BIGINT)'),
 ]
 
-# one-argument functions; NULL (not an error) outside the domain
-_UNARY = {          # name: needs TRY (domain errors -> NULL)
-    "abs": False, "ceil": False, "ceiling": False, "floor": False, "sign": False,
-    "sin": False, "cos": False, "tan": False, "cot": False, "atan": False,
-    "degrees": False, "radians": False, "exp": False,
-    "sqrt": True, "ln": True, "log2": True, "log10": True, "asin": True, "acos": True,
+# one-argument functions; NULL (not an error) outside the domain. A CASE guard, not
+# TRY(): DuckDB rejects aggregates inside TRY.
+_UNARY = {          # name: condition under which MySQL returns NULL
+    "abs": None, "ceil": None, "ceiling": None, "floor": None, "sign": None,
+    "sin": None, "cos": None, "tan": None, "cot": None, "atan": None,
+    "degrees": None, "radians": None, "exp": None,
+    "sqrt": "x < 0", "ln": "x <= 0", "log2": "x <= 0", "log10": "x <= 0",
+    "asin": "x < -1 OR x > 1", "acos": "x < -1 OR x > 1",
 }
-for _fn, _try in _UNARY.items():
-    _body = f"system.main.{_fn}(_mn_n(x))"
+for _fn, _bad in _UNARY.items():
+    # DOUBLE-returning functions also accept numbers written as text
+    _arg = "x" if _fn in ("abs", "ceil", "ceiling", "floor", "sign") else (
+        "CASE WHEN typeof(x) = 'VARCHAR' THEN _mn_num(CAST(x AS VARCHAR)) ELSE TRY_CAST(x AS DOUBLE) END")
+    _body = f"system.main.{_fn}({_arg})"
+    if _bad:
+        _cond = _bad.replace("x", _arg)
+        _body = f"CASE WHEN {_cond} THEN NULL ELSE {_body} END"
     if _fn == "atan":
-        PRELUDE.append(_m("atan", f"(x) AS {_body}", "(y, x) AS system.main.atan2(_mn_n(y), _mn_n(x))"))
+        PRELUDE.append(_m("atan", f"(x) AS {_body}", "(y, x) AS system.main.atan2(y, x)"))
     else:
-        PRELUDE.append(_m(_fn, f"(x) AS try({_body})" if _try else f"(x) AS {_body}"))
+        PRELUDE.append(_m(_fn, f"(x) AS {_body}"))
 
 PRELUDE += [
     _m("atan2", "(y, x) AS system.main.atan2(_mn_n(y), _mn_n(x))"),
-    _m("log", "(x) AS try(system.main.ln(_mn_n(x)))", "(b, x) AS _mn_log(_mn_n(b), _mn_n(x))"),
+    _m("log", "(x) AS CASE WHEN x <= 0 THEN NULL ELSE system.main.ln(x) END", "(b, x) AS _mn_log(_mn_n(b), _mn_n(x))"),
     _m("pow", "(x, y) AS system.main.pow(_mn_n(x), _mn_n(y))"),
     _m("power", "(x, y) AS system.main.pow(_mn_n(x), _mn_n(y))"),
     _m("mod", "(a, b) AS _mn_n(a) % _mn_n(b)"),
     # ROUND: DOUBLE -> half to even, exact values -> half away from zero (DuckDB's round)
-    _m("_mn_r1", "(x DOUBLE) AS _mn_re(x, 0)", "(x) AS system.main.round(x)"),
-    _m("_mn_r2", "(x DOUBLE, d) AS _mn_re(x, d)", "(x, d) AS system.main.round(x, d)"),
-    _m("round", "(x) AS _mn_r1(_mn_n(x))", "(x, d) AS _mn_r2(_mn_n(x), d)"),
-    # TRUNCATE: integers stay integers, everything else is cut (not rounded) at d places
-    _m("_mn_t",
-       "(x BIGINT, d BIGINT) AS CASE WHEN d >= 0 THEN x ELSE "
-       "x - x % CAST(system.main.pow(10, -d) AS BIGINT) END",
-       "(x, d) AS _mn_trunc(CAST(x AS VARCHAR), CAST(d AS BIGINT))"),
-    _m("truncate", "(x, d) AS _mn_t(_mn_n(x), d)"),
+    _m("_mn_r1", "(x) AS CASE WHEN typeof(x) IN ('DOUBLE', 'FLOAT') "
+       "THEN cast_to_type(_mn_re(TRY_CAST(x AS DOUBLE), 0), system.main.round(x)) "
+       "ELSE system.main.round(x) END"),
+    _m("_mn_r2", "(x, d) AS CASE WHEN typeof(x) IN ('DOUBLE', 'FLOAT') "
+       "THEN cast_to_type(_mn_re(TRY_CAST(x AS DOUBLE), d), system.main.round(x, d)) "
+       "ELSE system.main.round(x, d) END"),
+    _m("round", "(x) AS _mn_r1(x)", "(x, d) AS _mn_r2(x, d)"),
+    # TRUNCATE: cut (not round) at d places; the result keeps the argument's type
+    _m("truncate", "(x, d) AS cast_to_type(_mn_trunc(CAST(x AS VARCHAR), CAST(d AS BIGINT)), x)"),
     _m("conv", "(n, f, t) AS _mn_conv(CAST(n AS VARCHAR), CAST(f AS BIGINT), CAST(t AS BIGINT))"),
     _m("crc32", "(x) AS _mn_crc32(CAST(x AS VARCHAR))"),
 ]

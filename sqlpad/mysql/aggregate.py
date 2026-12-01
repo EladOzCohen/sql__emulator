@@ -220,19 +220,13 @@ def _b_json_object(inner, over):
                  parts[1], ")", over, ")")
 
 
-def _b_avg(inner, over):
-    if over or _starts_distinct(inner):
-        return None
-    return _join("_my_avg(", inner, ")")
-
-
 _AGG_BUILDERS = {
     "BIT_AND": _b_bit("bit_and", "18446744073709551615"),
     "BIT_OR": _b_bit("bit_or", "0"),
     "BIT_XOR": _b_bit("bit_xor", "0"),
     "JSON_ARRAYAGG": _b_json_array,
     "JSON_OBJECTAGG": _b_json_object,
-    "AVG": _b_avg,
+    
 }
 
 
@@ -743,9 +737,6 @@ def register(con) -> None:
 # --------------------------------------------------------------------------- #
 #  Macros
 # --------------------------------------------------------------------------- #
-_INT_TYPES = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT",
-              "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT")
-
 PRELUDE: list[str] = [
     # truth value / NOT / XOR on MySQL terms: numbers and strings are converted to numbers
     "CREATE OR REPLACE TEMP MACRO _my_not(x) AS "
@@ -755,12 +746,8 @@ PRELUDE: list[str] = [
     "WHEN (COALESCE(TRY_CAST(a AS DOUBLE), 0) <> 0) = (COALESCE(TRY_CAST(b AS DOUBLE), 0) <> 0) "
     "THEN 0 ELSE 1 END",
     # DISTINCT inside aggregates is not collation aware in DuckDB: compare text case-insensitively
-    "CREATE OR REPLACE TEMP MACRO _my_ci(x VARCHAR) AS lower(x), (x) AS x",
-    # AVG: DECIMAL for integers (4 extra digits) and decimals; DOUBLE stays DOUBLE
-    "CREATE OR REPLACE TEMP MACRO _my_avg(x DECIMAL) AS CAST(system.main.avg(x) AS DECIMAL(38, 6)), "
-    "(x DOUBLE) AS system.main.avg(x), "
-    + ", ".join(f"(x {t}) AS CAST(system.main.avg(x) AS DECIMAL(38, 4))" for t in _INT_TYPES)
-    + ", (x) AS system.main.avg(x)",
+    "CREATE OR REPLACE TEMP MACRO _my_ci(x) AS CASE WHEN typeof(x) = 'VARCHAR' "
+    "THEN cast_to_type(lower(CAST(x AS VARCHAR)), x) ELSE x END",
     # BIT_* results are BIGINT UNSIGNED
     "CREATE OR REPLACE TEMP MACRO _my_u64(r) AS "
     "CASE WHEN r < 0 THEN CAST(r AS HUGEINT) + 18446744073709551616 ELSE CAST(r AS HUGEINT) END",
