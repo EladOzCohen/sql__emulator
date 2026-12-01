@@ -252,7 +252,20 @@ and `tests/compat/audit_functions.py`
 lists documented functions that do not exist. Principled skips live in
 `tests/compat/known_skips*.json` (each needs a reason).
 
-Status (MySQL): all 518 manual examples pass or are skipped with a written reason (477 pass, 41 documented gaps in known_skips*.json; run tests/compat/regressions.py too). Known MySQL gaps: implicit text->number arithmetic ('1'+1), CAST AS UNSIGNED/YEAR, mixed-type IN/BETWEEN/IFNULL, _binary. BigQuery: 619 of 786 manual examples pass, 158 skipped with reasons (many only differ in how bytes/structs/DATETIME are displayed), 9 still fail (UNNEST as a column alias, FORMAT('%T'), octal escapes in b'..', COLLATE). Never define macros named like operators or core aggregates/window functions (they break SUM(x)+1 and windows); tests/compat/regressions.py guards this.
+**Run `python tests/run_all.py` after any change** (all suites, each with a timeout).
+Status (MySQL): manual examples 477 pass / 41 documented skips; analyst suites in
+`tests/mysql_qa/` compare values with SQLite or MySQL 8 behaviour. Known open items are
+listed in `KNOWN` in run_all.py and in the MySQL cheat-sheet (dialects.py).
+MySQL layout beyond the function modules: `names.py` (DuckDB-reserved words used as
+names, comments, string aliases), `strict.py` (reject what MySQL rejects), `lint.py`
+(checks needing the schema: lateral aliases, date arithmetic; error notes),
+`semantics.py` (ROUND, CAST, GREATEST, text branches, boolean arithmetic),
+`clauses.py` (joins, hints, locks), `ddl.py` (CREATE TABLE and DML).
+A rule raises `translate.UnsupportedSQL` to block a statement; any translator exception
+also blocks it (never run untranslated SQL: a multi-table DELETE once emptied a table).
+New rejection rules must be narrow and tested both ways: a false rejection is the
+worst outcome for the user. Compare values in tests, not just success.
+BigQuery: 619 of 786 manual examples pass, 158 skipped with reasons (many only differ in how bytes/structs/DATETIME are displayed), 9 still fail (UNNEST as a column alias, FORMAT('%T'), octal escapes in b'..', COLLATE). Never define macros named like operators or core aggregates/window functions (they break SUM(x)+1 and windows); tests/compat/regressions.py guards this.
 **Never give a macro typed overloads** (`(x VARCHAR) AS .., (x) AS ..`): with an
 aggregate/window argument DuckDB picks the wrong one and returns silently wrong
 numbers (`SUM(x)/2` gave 0.5, `ABS(SUM(x))` gave 1). Dispatch with `typeof()` +
