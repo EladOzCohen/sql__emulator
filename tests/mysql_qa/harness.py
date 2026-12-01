@@ -87,7 +87,13 @@ def _mysql():
     """Connect to the scratch database, wipe it and load TABLES."""
     import pymysql
 
+    own_db = os.environ.get("SQLPAD_MYSQL_DB")    # parallel runs: one scratch db each (sqlpad_*)
     con = pymysql.connect(read_default_file=MYSQL_CNF, charset="utf8mb4", autocommit=True)
+    if own_db:
+        if not own_db.startswith("sqlpad_"):
+            raise SystemExit("SQLPAD_MYSQL_DB must start with sqlpad_ (it gets wiped)")
+        con.cursor().execute(f"CREATE DATABASE IF NOT EXISTS `{own_db}` CHARACTER SET utf8mb4")
+        con.select_db(own_db)
     with con.cursor() as cur:
         cur.execute("SET FOREIGN_KEY_CHECKS = 0")
         cur.execute("SELECT table_name, table_type FROM information_schema.tables "
@@ -171,9 +177,17 @@ class QA:
             code = exc.args[0] if exc.args and isinstance(exc.args[0], int) else 0
             return None, (code, str(exc.args[-1]) if exc.args else str(exc))
 
-    def _server(self, sql, res, want, ordered, error=False):
-        """Real-server mode: judge SQLPad against MySQL, then the test against MySQL."""
+    def _server(self, sql, res, want, ordered, error=False, neutral=False):
+        """Real-server mode: judge SQLPad against MySQL, then the test against MySQL.
+
+        neutral=True (diff_file.py): no expectation at all, only SQLPad vs the server.
+        """
         rows, err = self.my_res
+        if neutral:
+            if err and err[0] not in _SETUP_ERRORS and not res.ok:
+                return                      # both reject: they agree
+            if err is None and res.ok and rows is None:
+                return                      # DDL / DML on both
         if err and err[0] in _SETUP_ERRORS:
             self._fail("MY-SETUP", sql, f"server {err[0]}: {err[1]}", res)
             return

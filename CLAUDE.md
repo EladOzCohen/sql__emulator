@@ -189,7 +189,18 @@ Still open (server-verified):
 - `'0.01' = 0` (MySQL 0, here 1); `CAST(1 - 2 AS UNSIGNED)`; derived table with
   duplicate column names; USE/FORCE INDEX of a missing index; FK to a missing table.
 - `SET sql_mode = ''` is accepted but ignored (MySQL then allows loose GROUP BY).
-Next for the emulator: those, then generate many more analyst queries and compare.
+Also fixed: text compared with a number (`zip = 2134`, `s IN (1,2)`, `'0.01' = 0`) via
+`semantics.text_number_compare` (last post rule; runtime typeof; skips SET/INSERT/UPDATE).
+
+Deep QA (in progress, 2026-12-01): `tests/mysql_qa/diff_file.py f.sql` runs every statement
+on SQLPad and the server and prints only differences (neutral: both-reject = agree).
+`SQLPAD_MYSQL=<cnf with an account that may create dbs> SQLPAD_MYSQL_DB=sqlpad_qa_x` gives
+each parallel run its own scratch db. Plan: 3 subagents (sonnet, medium) write 200+
+analyst queries each in tests/mysql_qa/deep/{aggregates,dates,windows_joins_strings}.sql
+(aggregates/KPIs; dates/times; joins/windows/set ops/strings, ~15% invalid SQL), report
+minimal repros by root cause; then fix, starting with WRONG. The first run was stopped
+by the usage limit before reporting: restart it.
+Next for the emulator: those, then the remaining open items above.
 Use only synthetic or sample data for this: no data received from third parties.
 
 ## Dialect layer (how MySQL / BigQuery work)
