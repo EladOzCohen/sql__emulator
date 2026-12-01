@@ -11,6 +11,8 @@ Sync (load new/changed CSVs). Same DuckDB files as the CLI.
 from __future__ import annotations
 
 import csv
+import datetime as dt
+import decimal
 import os
 import re
 
@@ -18,14 +20,14 @@ from . import catalog, core, dialects, render
 from .server import ServerError
 
 try:
-    from PyQt5.QtCore import QSettings, Qt, QUrl, pyqtSignal
+    from PyQt5.QtCore import QSettings, Qt, QTimer, QUrl, pyqtSignal
     from PyQt5.QtGui import (
         QColor, QDesktopServices, QFont, QFontMetrics, QFontMetricsF,
         QKeySequence, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
     )
     from PyQt5.QtWidgets import (
         QAbstractItemView, QAction, QApplication, QComboBox, QDialog, QFileDialog,
-        QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+        QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QSizePolicy,
         QShortcut, QSplitter, QTableWidget, QTableWidgetItem, QToolBar,
         QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
     )
@@ -174,6 +176,33 @@ class SqlEditor(QPlainTextEdit):
             self.setTextCursor(cursor)
 
 
+def _sort_key(value):
+    """NULL first (lowest, as in MySQL), then numbers, then dates/times, then text."""
+    if value is None:
+        return (0, 0)
+    if isinstance(value, bool):
+        return (1, int(value))
+    if isinstance(value, (int, float, decimal.Decimal)):
+        return (1, value)
+    if isinstance(value, (dt.date, dt.time, dt.datetime, dt.timedelta)):
+        return (2, str(value))
+    return (3, str(value).casefold(), str(value))
+
+
+class _SortItem(QTableWidgetItem):
+    """A cell that sorts by its real value (9 < 10), not by its text ("10" < "9")."""
+
+    def __init__(self, text: str, key):
+        super().__init__(text)
+        self._key = key
+
+    def __lt__(self, other):  # noqa: D105
+        try:
+            return self._key < other._key
+        except (AttributeError, TypeError):
+            return self.text() < other.text()
+
+
 def _looks_numeric(text: str) -> bool:
     try:
         float(text)
@@ -194,8 +223,80 @@ class ResultsTable(QTableWidget):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._headers: list[str] = []
+        self._sort: tuple[int, int] | None = None     # (column, Qt sort order) shown now
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._menu)
+        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.setSelectionBehavior(QAbstractItemView.SelectItems)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setAlternatingRowColors(True)
+        header = self.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(False)          # the ▲ / ▼ is in the header text
+        # a header click sorts only; it must not select the column (Qt does by default)
+        for signal in (header.sectionPressed, header.sectionEntered):
+            try:
+                signal.disconnect()
+            except TypeError:
+                pass
+        header.sectionClicked.connect(self.toggle_sort)
+        header.setContextMenuPolicy(Qt.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._header_menu)
+
+    # ---- content ------------------------------------------------------------ #
+    def set_result(self, columns, rows) -> None:
+        self.clear()
+        self._headers = [str(c) for c in columns]
+        self._sort = None
+        self.setColumnCount(len(columns))
+        self.setRowCount(len(rows))
+        self.setHorizontalHeaderLabels(self._headers)
+        null_color = QColor("#777777")
+        for r, row in enumerate(rows):
+            for c, val in enumerate(row):
+                item = _SortItem("NULL" if val is None else str(val), _sort_key(val))
+                if val is None:
+                    item.setForeground(null_color)
+                self.setItem(r, c, item)
+        self.resizeColumnsToContents()
+
+    def clear_result(self) -> None:
+        self.clear()
+        self._headers = []
+        self._sort = None
+        self.setRowCount(0)
+        self.setColumnCount(0)
+
+    # ---- sorting (header click: ▲ ascending, again: ▼ descending) ----------- #
+    def toggle_sort(self, column: int) -> None:
+        if self._sort and self._sort[0] == column and self._sort[1] == Qt.AscendingOrder:
+            self.sort_by(column, Qt.DescendingOrder)
+        else:
+            self.sort_by(column, Qt.AscendingOrder)
+
+    def sort_by(self, column: int, order) -> None:
+        if not 0 <= column < len(self._headers):
+            return
+        self.sortItems(column, order)
+        self._sort = (column, order)
+        for c, name in enumerate(self._headers):
+            mark = ""
+            if c == column:
+                mark = "  ▲" if order == Qt.AscendingOrder else "  ▼"
+            self.horizontalHeaderItem(c).setText(name + mark)
+
+    def _header_menu(self, pos) -> None:
+        column = self.horizontalHeader().logicalIndexAt(pos)
+        if column < 0:
+            return
+        menu = QMenu(self)
+        menu.addAction("Sort ascending  ▲", lambda: self.sort_by(column, Qt.AscendingOrder))
+        menu.addAction("Sort descending  ▼", lambda: self.sort_by(column, Qt.DescendingOrder))
+        menu.addSeparator()
+        menu.addAction("Select column", lambda: self.selectColumn(column))
+        menu.exec_(self.horizontalHeader().mapToGlobal(pos))
 
     def wheelEvent(self, event):  # noqa: N802 (Qt signature)
         if not _wheel_zoom(self, event):
@@ -234,8 +335,7 @@ class ResultsTable(QTableWidget):
             return
         lines = ["\t".join(row) for row in grid]
         if headers:
-            names = [self.horizontalHeaderItem(c).text() if self.horizontalHeaderItem(c) else ""
-                     for c in cols]
+            names = [self._headers[c] if c < len(self._headers) else "" for c in cols]
             lines.insert(0, "\t".join(names))
         QApplication.clipboard().setText("\n".join(lines))
 
@@ -269,10 +369,64 @@ class ResultsTable(QTableWidget):
 
 
 # --------------------------------------------------------------------------- #
+#  One editor + its results: the window shows one, or two side by side (Split)
+# --------------------------------------------------------------------------- #
+class QueryPane(QWidget):
+    def __init__(self, name: str, text: str, parent=None):
+        super().__init__(parent)
+        self.name = name
+        self.current_file: str | None = None
+        self.last_result: tuple[list[str], list] | None = None
+
+        self.title = QLabel(name)
+        self.title.setObjectName("paneTitle")
+        self.title.setVisible(False)                 # shown only while split
+
+        self.editor = SqlEditor()
+        self.editor.setPlainText(text)
+        self.highlighter = SqlHighlighter(self.editor.document())
+
+        self.table = ResultsTable()
+        self.status = QLabel("Ready")
+        self.status.setObjectName("status")
+        self.status.setWordWrap(True)
+        # long status / title text must never force the pane wider (keeps Split at 50/50)
+        for label in (self.status, self.title):
+            label.setSizePolicy(QSizePolicy.Ignored, label.sizePolicy().verticalPolicy())
+            label.setMinimumWidth(1)
+
+        results = QWidget()
+        rlay = QVBoxLayout(results)
+        rlay.setContentsMargins(0, 0, 0, 0)
+        rlay.addWidget(self.table)
+        rlay.addWidget(self.status)
+
+        vsplit = QSplitter(Qt.Vertical)
+        vsplit.addWidget(self.editor)
+        vsplit.addWidget(results)
+        vsplit.setSizes([380, 340])
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self.title)
+        lay.addWidget(vsplit)
+
+    def mark_active(self, active: bool, split: bool) -> None:
+        self.title.setVisible(split)
+        self.title.setText(f"  {self.name}" + ("   ● active (Ctrl+Enter runs here)" if active else ""))
+        self.title.setProperty("active", active)
+        self.title.setStyleSheet(
+            "background:#094771; color:#ffffff; padding:3px;" if active
+            else "background:#2d2d30; color:#9d9d9d; padding:3px;")
+
+
+# --------------------------------------------------------------------------- #
 #  Main window
 # --------------------------------------------------------------------------- #
 _FONT_MIN, _FONT_MAX, _FONT_DEFAULT = 7, 40, 12      # editor (A−/A+, Ctrl+Plus/Minus)
 _GRID_MIN, _GRID_MAX, _GRID_DEFAULT = 6.0, 30.0, 9.0   # results grid + tree (Ctrl+wheel there)
+_ROW_CAP = 10000                                       # rows drawn in the results grid
 
 _STARTER = (
     "-- Ctrl+Enter runs the statement under the cursor (or selection).\n"
@@ -334,8 +488,8 @@ class IdeWindow(QMainWindow):
             dialect = self.dialect = dialects.resolve("mysql")
             self.con, report = core.connect_ex(db_path, dialect=dialect)
         self.active_db = catalog.current_database(self.con)
-        self.current_file: str | None = None
-        self.last_result: tuple[list[str], list] | None = None
+        self.panes: list[QueryPane] = []
+        self.pane: QueryPane | None = None       # the active one: Run, Open, Save act on it
 
         # zoom level is remembered between runs (git-ignored ini next to data/)
         self.settings = QSettings(
@@ -389,7 +543,13 @@ class IdeWindow(QMainWindow):
         translated = QAction("⇄ SQL", self)
         translated.setToolTip("Show the DuckDB SQL this dialect runs for the selection / current statement")
         translated.triggered.connect(self.show_translation)
-        for a in (run, run_all, open_a, save_a, export, sync, translated, zoom_out, zoom_in):
+        self.split_action = QAction("⫽ Split", self)
+        self.split_action.setToolTip(
+            "Open side B next to A with a copy of the SQL, to run two versions and compare "
+            "the results side by side (Ctrl+\\). Click into a side to make it the active one.")
+        self.split_action.triggered.connect(self.toggle_split)
+        for a in (run, run_all, open_a, save_a, export, sync, translated, zoom_out, zoom_in,
+                  self.split_action):
             tb.addAction(a)
         tb.addSeparator()
 
@@ -414,39 +574,92 @@ class IdeWindow(QMainWindow):
         self.tree.itemDoubleClicked.connect(self.on_tree_double)
         self.tree.customContextMenuRequested.connect(self.on_tree_menu)
 
-        self.editor = SqlEditor()
-        self.editor.setPlainText(_STARTER)
-        self.editor.zoom_requested.connect(self.zoom)
-        self.highlighter = SqlHighlighter(self.editor.document())
-
-        self.table = ResultsTable()
-        self.table.zoom_requested.connect(self.zoom_grid)
-        self.table.insert_requested.connect(self.insert_into_editor)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectItems)   # cells; header = column
-        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        self.table.setAlternatingRowColors(True)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-
-        self.status = QLabel("Ready")
-        self.status.setObjectName("status")
-
-        results = QWidget()
-        rlay = QVBoxLayout(results)
-        rlay.setContentsMargins(0, 0, 0, 0)
-        rlay.addWidget(self.table)
-        rlay.addWidget(self.status)
-
-        vsplit = QSplitter(Qt.Vertical)
-        vsplit.addWidget(self.editor)
-        vsplit.addWidget(results)
-        vsplit.setSizes([380, 340])
+        self.pane_split = QSplitter(Qt.Horizontal)       # pane A, and B while split
+        self._add_pane("A", _STARTER)
 
         hsplit = QSplitter(Qt.Horizontal)
         hsplit.addWidget(self.tree)
-        hsplit.addWidget(vsplit)
+        hsplit.addWidget(self.pane_split)
         hsplit.setSizes([240, 860])
         self.setCentralWidget(hsplit)
+        QApplication.instance().focusChanged.connect(self._on_focus_changed)
+
+    # ---- panes (Split: a second editor + results side by side) ------------- #
+    # Run / Open / Save / Export / results act on the active pane (last clicked or typed in).
+    editor = property(lambda self: self.pane.editor)
+    table = property(lambda self: self.pane.table)
+    status = property(lambda self: self.pane.status)
+
+    @property
+    def last_result(self):
+        return self.pane.last_result
+
+    @last_result.setter
+    def last_result(self, value):
+        self.pane.last_result = value
+
+    @property
+    def current_file(self):
+        return self.pane.current_file
+
+    @current_file.setter
+    def current_file(self, value):
+        self.pane.current_file = value
+
+    def _add_pane(self, name: str, text: str) -> "QueryPane":
+        pane = QueryPane(name, text)
+        pane.editor.zoom_requested.connect(self.zoom)
+        pane.table.zoom_requested.connect(self.zoom_grid)
+        pane.table.insert_requested.connect(lambda t, p=pane: self._insert_into(p, t))
+        self.panes.append(pane)
+        self.pane_split.addWidget(pane)
+        self._set_active(pane)
+        return pane
+
+    def toggle_split(self) -> None:
+        """Open side B with a copy of A's SQL, or close it."""
+        if len(self.panes) == 1:
+            a = self.panes[0]
+            b = self._add_pane("B", a.editor.toPlainText())
+            if hasattr(self, "grid_size"):
+                self._apply_font()
+            # half / half, once B is laid out (sizes set before that are ignored)
+            QTimer.singleShot(0, lambda: self.pane_split.setSizes([10000, 10000]))
+            b.status.setText("Side B: a copy of A's SQL. Change it, run it, compare with A.")
+            b.editor.setFocus()
+            self.split_action.setText("✕ Close B")
+            return
+        b = self.panes[-1]
+        answer = QMessageBox.question(
+            self, "Close side B", "Close side B? Its SQL and results will be gone.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if answer != QMessageBox.Yes:
+            return
+        self.panes.remove(b)
+        b.setParent(None)
+        b.deleteLater()
+        self._set_active(self.panes[0])
+        self.panes[0].editor.setFocus()
+        self.split_action.setText("⫽ Split")
+
+    def _set_active(self, pane: "QueryPane") -> None:
+        self.pane = pane
+        split = len(self.panes) > 1
+        for p in self.panes:
+            p.mark_active(p is pane, split)
+
+    def _on_focus_changed(self, _old, new) -> None:
+        widget = new
+        while widget is not None:
+            if widget in self.panes:
+                if widget is not self.pane:
+                    self._set_active(widget)
+                return
+            widget = widget.parentWidget()
+
+    def _insert_into(self, pane: "QueryPane", text: str) -> None:
+        self._set_active(pane)
+        self.insert_into_editor(text)
 
     def _build_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+Return"), self, self.run_current)
@@ -460,6 +673,7 @@ class IdeWindow(QMainWindow):
         for seq in ("Ctrl+-", "Ctrl+Minus"):
             QShortcut(QKeySequence(seq), self, lambda: self.zoom(-1))
         QShortcut(QKeySequence("Ctrl+0"), self, self.zoom_reset)
+        QShortcut(QKeySequence("Ctrl+\\"), self, self.toggle_split)
 
     # ---- Zoom ------------------------------------------------------------- #
     def zoom(self, delta: int) -> None:
@@ -495,19 +709,22 @@ class IdeWindow(QMainWindow):
     def _apply_editor_font(self) -> None:
         """The editor only: results and the database tree keep their size."""
         editor_font = QFont("Consolas", self.font_size)
-        self.editor.setFont(editor_font)
-        self.editor.setTabStopDistance(
-            len(SqlEditor.INDENT) * QFontMetricsF(editor_font).horizontalAdvance(" "))
+        for pane in self.panes:
+            pane.editor.setFont(editor_font)
+            pane.editor.setTabStopDistance(
+                len(SqlEditor.INDENT) * QFontMetricsF(editor_font).horizontalAdvance(" "))
 
     def _apply_grid_font(self) -> None:
-        side_font = QFont(self.table.font())
+        side_font = QFont(self.tree.font())
         side_font.setPointSizeF(self.grid_size)
-        for widget in (self.table, self.tree):
-            widget.setFont(side_font)
-        self.table.horizontalHeader().setFont(side_font)
-        self.table.verticalHeader().setFont(side_font)
-        self.table.verticalHeader().setDefaultSectionSize(QFontMetrics(side_font).height() + 10)
-        self.table.resizeColumnsToContents()
+        self.tree.setFont(side_font)
+        for pane in self.panes:
+            t = pane.table
+            t.setFont(side_font)
+            t.horizontalHeader().setFont(side_font)
+            t.verticalHeader().setFont(side_font)
+            t.verticalHeader().setDefaultSectionSize(QFontMetrics(side_font).height() + 10)
+            t.resizeColumnsToContents()
 
     # ---- Actions ---------------------------------------------------------- #
     def _current_sql(self) -> str:
@@ -575,35 +792,21 @@ class IdeWindow(QMainWindow):
         if last is not None:
             self._show_result(last.columns, last.rows)
             self.last_result = (last.columns, last.rows)
-            self.set_status(f"{len(last.rows)} rows · {total_ms:.1f} ms{notes}")
+            capped = (f" (showing the first {_ROW_CAP}; a header-click sort orders only those)"
+                      if len(last.rows) > _ROW_CAP else "")
+            self.set_status(f"{len(last.rows)} rows{capped} · {total_ms:.1f} ms{notes}")
         else:
             self._clear_table()
             self.last_result = None
             self.set_status(f"OK · {total_ms:.1f} ms{notes}")
         self._after_execute()
 
-    def _show_result(self, columns, rows, cap: int = 10000) -> None:
-        shown = rows[:cap]
-        t = self.table
-        t.clear()
-        t.setColumnCount(len(columns))
-        t.setRowCount(len(shown))
-        t.setHorizontalHeaderLabels([str(c) for c in columns])
-        null_color = QColor("#777777")
-        for r, row in enumerate(shown):
-            for c, val in enumerate(row):
-                item = QTableWidgetItem("NULL" if val is None else str(val))
-                if val is None:
-                    item.setForeground(null_color)
-                t.setItem(r, c, item)
-        t.resizeColumnsToContents()
-        if len(rows) > cap:
-            self.set_status(f"{len(rows)} rows (showing first {cap})")
+    def _show_result(self, columns, rows, cap: int = None) -> None:
+        cap = cap or _ROW_CAP
+        self.table.set_result(columns, rows[:cap])
 
     def _clear_table(self) -> None:
-        self.table.clear()
-        self.table.setRowCount(0)
-        self.table.setColumnCount(0)
+        self.table.clear_result()
 
     # ---- Databases tree --------------------------------------------------- #
     def _after_execute(self) -> None:
