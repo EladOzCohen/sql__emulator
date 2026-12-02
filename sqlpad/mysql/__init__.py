@@ -29,7 +29,8 @@ SESSION = [
     "SET default_null_order = 'nulls_first_on_asc_last_on_desc'",   # NULL sorts lowest
 ]
 
-_MODULE_NAMES = ("temporal", "strings", "numeric", "control", "aggregate", "admin", "ddl")
+_MODULE_NAMES = ("temporal", "strings", "numeric", "control", "aggregate", "admin", "ddl",
+                 "session")
 
 
 def _load(name: str):
@@ -71,6 +72,14 @@ def prelude() -> list[str]:
     for m in MODULES:
         out.extend(m.PRELUDE)
     return out
+
+
+def execute(con, statement: str, sql: str):
+    """Run translated SQL with MySQL's session rules (transactions, AUTO_INCREMENT)."""
+    session = sys.modules.get(f"{__name__}.session")
+    if session is None:
+        return con.execute(sql)
+    return session.execute(con, statement, sql)
 
 
 def register(con) -> None:
