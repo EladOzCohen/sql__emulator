@@ -323,6 +323,126 @@ def _check_duplicate_columns(sig, word, punct) -> None:
         if dup is not None:
             _reject(f"duplicate column name '{dup}' in a derived table / CTE. "
                     "Give each column its own alias (AS ...).")
+# --------------------------------------------------------------------------- #
+#  Units of INTERVAL / EXTRACT / TIMESTAMPDIFF / TIMESTAMPADD
+# --------------------------------------------------------------------------- #
+_SIMPLE_UNITS = frozenset("MICROSECOND SECOND MINUTE HOUR DAY WEEK MONTH QUARTER YEAR".split())
+_TSI_UNITS = frozenset(f"SQL_TSI_{u}" for u in _SIMPLE_UNITS - {"MICROSECOND"})
+_TSD_UNITS = _SIMPLE_UNITS | _TSI_UNITS                      # TIMESTAMPDIFF / TIMESTAMPADD
+_INTERVAL_UNITS = _TSD_UNITS | frozenset(
+    "SECOND_MICROSECOND MINUTE_MICROSECOND MINUTE_SECOND HOUR_MICROSECOND HOUR_SECOND "
+    "HOUR_MINUTE DAY_MICROSECOND DAY_SECOND DAY_MINUTE DAY_HOUR YEAR_MONTH".split())
+_UNIT_HINT = ("Use MICROSECOND, SECOND, MINUTE, HOUR, DAY, WEEK, MONTH, QUARTER or YEAR "
+              "(singular, no quotes)")
+# words that continue an expression (so they are not where the unit goes)
+_OPERATOR_WORDS = frozenset("AND OR XOR NOT IS LIKE IN BETWEEN REGEXP RLIKE SOUNDS DIV MOD "
+                            "COLLATE ESCAPE BINARY MEMBER OF OVER".split())
+_VALUE_WORDS = frozenset("NULL TRUE FALSE UNKNOWN".split())
+
+
+def _interval_unit(sig, word, punct, i: int) -> None:
+    """`INTERVAL expr unit` at sig[i]: reject a missing or unknown unit (MySQL: error 1064).
+    Anything this scan does not understand is let through."""
+    k = i + 1
+    operand = False
+    if punct(k) == "(":                       # INTERVAL(N, N1, ...) is a function
+        close = _closing(punct, len(sig), k)
+        if close < 0 or _argument_count(sig, punct, k) > 1:
+            return
+        k, operand = close + 1, True
+    cases = 0
+    while k < len(sig):
+        t = sig[k]
+        if t.kind == tr.PUNCT:
+            p = t.text
+            if p == "(":
+                close = _closing(punct, len(sig), k)
+                if close < 0:
+                    return
+                k, operand = close + 1, True
+                continue
+            if p in (")", ",", ";"):
+                break
+            if p == "?":
+                operand = True
+            elif p == "@":
+                return
+            else:
+                operand = False                # an operator, '.', ...
+        elif t.kind == tr.WORD:
+            w = t.upper
+            if operand and cases == 0 and w in _INTERVAL_UNITS and punct(k + 1) != "(":
+                return                         # the unit: fine
+            if w == "CASE":
+                cases, operand = cases + 1, False
+            elif w == "END" and cases:
+                cases, operand = cases - 1, True
+            elif cases and w in ("WHEN", "THEN", "ELSE"):
+                operand = False
+            elif w in _OPERATOR_WORDS:
+                operand = False
+            elif w in _VALUE_WORDS:
+                operand = True
+            elif w == "INTERVAL":
+                return
+            elif not operand:
+                operand = True                 # a column or a function name
+            elif cases:
+                return
+            else:
+                if w.endswith("S") and w[:-1] in _SIMPLE_UNITS or w in (
+                        "MILLISECOND", "FORTNIGHT", "DECADE", "CENTURY", "MILLENNIUM", "EPOCH",
+                        "DOW", "DOY", "ISODOW", "ISOYEAR") or w in _UNITISH:
+                    _reject(f"INTERVAL ... {t.text}: '{t.text}' is not an interval unit. "
+                            f"{_UNIT_HINT}, or a compound unit such as DAY_HOUR.")
+                break                          # FROM, AS, WHERE ...: the unit is missing
+        elif t.kind == tr.BQ and operand:
+            _reject(f"INTERVAL ... {t.text}: a unit cannot be quoted. {_UNIT_HINT}.")
+        elif t.kind == tr.STR and operand and sig[k - 1].kind == tr.STR:
+            pass                               # 'a' 'b' is one string
+        elif t.kind in (tr.NUM, tr.STR, tr.BQ) and not operand:
+            operand = True
+        else:
+            return
+        k += 1
+    if not operand or cases:
+        return
+    first = sig[i + 1] if i + 1 < len(sig) else None
+    if first is not None and first.kind == tr.STR and any(c.isalpha() for c in (first.value or "")):
+        _reject("INTERVAL '1 day'. Write INTERVAL 1 DAY.")
+    _reject("INTERVAL needs a unit: INTERVAL 1 DAY, INTERVAL 2 HOUR ...")
+
+
+_UNITISH = frozenset(u + "S" for u in _SIMPLE_UNITS) | frozenset(
+    "DAYOFWEEK DAYOFYEAR WEEKDAY MONTHNAME DAYNAME WEEKOFYEAR YEARWEEK FRAC_SECOND "
+    "SQL_TSI_MICROSECOND SQL_TSI_FRAC_SECOND NANOSECOND NANOSECONDS".split())
+
+
+def _unit_argument(sig, word, punct, i: int) -> None:
+    """EXTRACT(unit FROM d), TIMESTAMPDIFF(unit, a, b), TIMESTAMPADD(unit, n, d)."""
+    name = word(i)
+    if punct(i + 1) != "(" or punct(i - 1) == "." or i + 2 >= len(sig):
+        return
+    t = sig[i + 2]
+    after = word(i + 3) == "FROM" if name == "EXTRACT" else punct(i + 3) == ","
+    units = _INTERVAL_UNITS if name == "EXTRACT" else _TSD_UNITS
+    example = "EXTRACT(YEAR FROM d)" if name == "EXTRACT" else f"{name}(DAY, ...)"
+    if t.kind in (tr.STR, tr.BQ) and after:
+        _reject(f"{name}({t.text} ...): the unit is a keyword, not a quoted string. "
+                f"Write {example}.")
+    if t.kind == tr.WORD and after and t.upper not in units:
+        _reject(f"{name}({t.text} ...): '{t.text}' is not a unit here. {_UNIT_HINT}"
+                + (", or a compound unit such as YEAR_MONTH." if name == "EXTRACT" else "."))
+
+
+def _check_temporal_units(sig, word, punct) -> None:
+    for i, t in enumerate(sig):
+        if t.kind != tr.WORD or punct(i - 1) == ".":
+            continue
+        if t.upper == "INTERVAL":
+            _interval_unit(sig, word, punct, i)
+        elif t.upper in ("EXTRACT", "TIMESTAMPDIFF", "TIMESTAMPADD"):
+            _unit_argument(sig, word, punct, i)
 
 
 def check(toks: list[tr.Tok]) -> list[tr.Tok]:
@@ -343,6 +463,7 @@ def check(toks: list[tr.Tok]) -> list[tr.Tok]:
     _check_distinct_windows(sig, word, punct)
     _check_window_calls(sig, word, punct)
     _check_duplicate_columns(sig, word, punct)
+    _check_temporal_units(sig, word, punct)
 
     is_query = word(0) in ("SELECT", "WITH") or punct(0) == "("
 
@@ -405,9 +526,6 @@ def check(toks: list[tr.Tok]) -> list[tr.Tok]:
                 _reject(f"CAST(x AS {w}). Use SIGNED, UNSIGNED, DECIMAL(p,s), CHAR, DATE, "
                         "DATETIME or DOUBLE.")
             continue
-        if w == "INTERVAL" and i + 1 < len(sig) and sig[i + 1].kind == tr.STR \
-                and any(c.isalpha() for c in (sig[i + 1].value or "")):
-            _reject("INTERVAL '1 day'. Write INTERVAL 1 DAY.")
         if w in ("REPLACE", "RENAME") and punct(i - 1) == "*" and punct(i + 1) == "(" \
                 and (word(i - 2) == "SELECT" or punct(i - 2) in (",", ".")):
             _reject(f"SELECT * {w}(...). List the columns you want.")
