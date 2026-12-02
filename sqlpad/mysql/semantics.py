@@ -281,7 +281,8 @@ def _is_condition(toks: list[tr.Tok], open_: int, close: int) -> bool:
         elif depth == 0 and ((t.kind == tr.PUNCT and t.text in _COMPARISON)
                              or t.is_word("LIKE", "IN", "BETWEEN", "IS", "REGEXP", "RLIKE")):
             found = True
-    return found
+    # (NOT x) and (a AND b) / (a OR b) are conditions too: 1 / 0 in MySQL arithmetic
+    return found or toks[first].kind == tr.WORD and toks[first].text.strip().upper() == "NOT"
 
 
 def _condition_columns(toks: list[tr.Tok]) -> list[tuple[int, int]]:
