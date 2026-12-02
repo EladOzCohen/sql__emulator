@@ -182,6 +182,28 @@ def clauses(q):
     q.expect("SELECT COUNT(*) FROM users WHERE plan IN (0, 5)", [(6,)])
     q.expect("SELECT '02134' = 2134, '0.01' = 0, '10' > 9.5, 'abc' < 1, NULL = 0", [(1, 0, 1, 1, None)])
     q.expect("SELECT COUNT(*) FROM users WHERE user_id = 3 AND country <> 0", [(0,)])
+    # deep QA against MySQL 8.0.46 (2026-12-02): every value below was checked on the server
+    q.expect("SELECT '10' + '5', '5 apples' + 5, 'abc' + 1, '10' / '4', 1 + '1' * '2'", [(15, 10, 1, 2.5, 3)])
+    q.expect("SELECT SUM(name), MAX(ABS(country)) FROM users WHERE user_id = 1", [(0, 0)])
+    q.expect("SELECT 'a' || 'b', '1' || 0, '2' AND '3'", [(0, 1, 1)])
+    q.expect("SELECT CONCAT(2/3, '|', 1.25/3, '|', 10/4, '|', (2/3)*100, '|', 2/3/3)",
+             [("0.6667|0.416667|2.5000|66.6667|0.22222222",)])
+    q.expect("SELECT CONCAT(AVG(user_id), '|', COUNT(*)/3) FROM users", [("4.0000|2.3333",)])
+    q.expect("SELECT CONCAT('x', 1e0), CONCAT(CAST(0 AS DOUBLE), '!'), CONCAT(1e20, '')",
+             [("x1", "0!", "1e20")])
+    q.expect("SELECT DATE '2024-01-31' + INTERVAL 1 MONTH, TIMESTAMP '2024-01-31 10:00:00' - INTERVAL 1 DAY",
+             [("2024-02-29", "2024-01-30 10:00:00")])
+    q.expect("SELECT DATE('20240131'), DATE('2024-02-30'), CAST(20240131 AS DATE), CAST('20240131123456' AS DATETIME)",
+             [("2024-01-31", None, "2024-01-31", "2024-01-31 12:34:56")])
+    q.expect("SELECT CAST('12abc' AS SIGNED), CAST('abc' AS SIGNED), CAST('1.9' AS SIGNED), CAST(1.9 AS SIGNED), "
+             "CAST('1.5x' AS DECIMAL(10,2)), CAST('1e2' AS DECIMAL(10,2)), CAST('9999999999' AS DECIMAL(5,0)), "
+             "CAST(123456.7 AS DECIMAL(5,1))", [(12, 0, 1, 2, 1.5, 100, 99999, 9999.9)])
+    q.expect("SELECT LEAST('a','B'), GREATEST('a','B'), LEAST('b','A','c'), 'a' = 'á'", [("a", "B", "A", 1)])
+    q.expect("SELECT LPAD('abc', 5, ''), LPAD('Hello', 5, '')", [("", "Hello")])
+    q.expect("SELECT 123456789 * 1000, 2147483647 + 1, ROUND(1234.567, -2)", [(123456789000, 2147483648, 1200)])
+    q.expect("WITH RECURSIVE f(n, fact) AS (SELECT 1, 1 UNION ALL SELECT n + 1, fact * (n + 1) FROM f WHERE n < 15) "
+             "SELECT MAX(fact) FROM f", [(1307674368000,)])
+    q.expect_error("SELECT user_id * 2 AS d FROM users WHERE d > 4")
     q.expect("SELECT user_id FROM users ORDER BY FIELD(user_id, 3, 1) DESC, user_id LIMIT 2", [(1,), (3,)])
     q.expect("SELECT referrer_id FROM users ORDER BY referrer_id LIMIT 1", [(None,)])
     q.expect("SELECT referrer_id FROM users ORDER BY referrer_id DESC LIMIT 1", [(3,)])

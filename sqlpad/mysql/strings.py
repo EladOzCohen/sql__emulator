@@ -386,7 +386,7 @@ def _pad(s, n, pad, left):
     if n <= len(s):
         return s[:n]
     if pad == "":
-        return None
+        return ""                   # MySQL 8.0.46: LPAD('abc', 5, '') = '' (checked on the server)
     need = n - len(s)
     fill = (pad * (need // len(pad) + 1))[:need]
     return fill + s if left else s + fill

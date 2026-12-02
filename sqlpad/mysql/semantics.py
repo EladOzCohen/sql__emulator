@@ -112,9 +112,24 @@ def _cast(expr: str, target: str) -> str | None:
                         f"CAST({expr} AS BIGINT)")
     m = re.fullmatch(r"(DECIMAL|DEC|NUMERIC)( ?\( ?\d+ ?(, ?\d+ ?)?\))?", kind)
     if m:
-        target_type = "DECIMAL" + m.group(2).strip() if m.group(2) else "DECIMAL(10, 0)"
-        return _text_or(expr, f"CAST({_text_prefix(expr, r'^\s*[+-]?(\d+\.?\d*|\.\d+)')} AS {target_type})",
-                        f"CAST({expr} AS {target_type})")
+        digits = re.findall(r"\d+", m.group(2) or "")
+        p = int(digits[0]) if digits else 10
+        s = int(digits[1]) if len(digits) > 1 else 0
+        if not 0 <= s <= min(p, 30) or not 1 <= p <= 65:
+            return None                                   # DuckDB reports the bad type
+        p = min(p, 38)
+        # '1e2' -> 100; a value too big for the type becomes its largest value (99999 for
+        # DECIMAL(5,0)) as MySQL does with a warning, instead of DuckDB's overflow error
+        pref = _text_prefix(expr, r'^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?')
+        wide = f"DECIMAL(38, {s})"
+        value = _text_or(expr,
+                         f"(CASE WHEN {pref} ILIKE '%e%' THEN CAST(CAST({pref} AS DOUBLE) AS {wide}) "
+                         f"ELSE CAST({pref} AS {wide}) END)",
+                         f"CAST({expr} AS {wide})")
+        top = "9" * (p - s) + ("." + "9" * s if s else "") if p > s else "0." + "9" * s
+        limit = f"CAST('{top}' AS {wide})"
+        return (f"CAST((CASE WHEN {value} > {limit} THEN {limit} WHEN {value} < -{limit} "
+                f"THEN -{limit} ELSE {value} END) AS DECIMAL({p}, {s}))")
     if kind == "DATE":
         return (f"(CASE WHEN typeof({expr}) IN ({_TEMPORAL_TYPES}) THEN CAST({expr} AS DATE) "
                 f"ELSE _my_date(CAST({expr} AS VARCHAR)) END)")

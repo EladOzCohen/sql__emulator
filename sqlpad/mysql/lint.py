@@ -199,9 +199,11 @@ def check_alias_use(con, statement: str) -> str | None:
                            and not (start <= k < block_end and _after_from(sig, items, where, k))]
                 if any(_name(t) == name for t in outside):
                     continue
-                if columns is None:
-                    columns = {r[0].lower() for r in con.execute(
-                        "SELECT DISTINCT column_name FROM duckdb_columns() WHERE NOT internal").fetchall()}
+                if columns is None:          # columns of the tables this statement names only
+                    used = {_name(t) for t in sig} - {None}
+                    columns = {c for table, c in con.execute(
+                        "SELECT DISTINCT lower(table_name), lower(column_name) FROM duckdb_columns() "
+                        "WHERE NOT internal").fetchall() if table in used}
                 if name not in columns:
                     return (f"Not valid in MySQL 8: Unknown column '{name}'. A SELECT alias cannot be used "
                             f"{place}. Repeat the expression, or compute it in a CTE / subquery first.")
