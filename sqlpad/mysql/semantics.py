@@ -926,7 +926,73 @@ def distinct_order_by(toks: list[tr.Tok]) -> list[tr.Tok]:
     return toks
 
 
-PRE_RULES: list = [cte_self_reference, distinct_order_by, typed_literals, text_arithmetic,
+def _dml_target(toks) -> str | None:
+    """The table an UPDATE / DELETE / INSERT ... VALUES writes to (single-table forms)."""
+    i = tr.next_sig(toks, -1)
+    if i >= len(toks):
+        return None
+    verb = toks[i].upper if toks[i].kind == tr.WORD else ""
+    j = tr.next_sig(toks, i)
+    while j < len(toks) and toks[j].is_word("LOW_PRIORITY", "QUICK", "IGNORE", "INTO"):
+        if verb == "DELETE" and toks[j].is_word("QUICK", "LOW_PRIORITY", "IGNORE"):
+            pass
+        j = tr.next_sig(toks, j)
+    if verb == "DELETE":
+        if j >= len(toks) or not toks[j].is_word("FROM"):
+            return None                       # DELETE a FROM a JOIN ..: other rules handle it
+        j = tr.next_sig(toks, j)
+    elif verb not in ("UPDATE", "INSERT", "REPLACE"):
+        return None
+    if j >= len(toks):
+        return None
+    name = _ident(toks[j])
+    n = tr.next_sig(toks, j)
+    while n < len(toks) and toks[n].is_punct("."):   # db.table
+        j = tr.next_sig(toks, n)
+        name = _ident(toks[j]) if j < len(toks) else None
+        n = tr.next_sig(toks, j)
+    if verb in ("INSERT", "REPLACE"):
+        if not any(t.is_word("VALUES", "VALUE", "SET") for t in toks):
+            return None                       # INSERT .. SELECT FROM t is allowed in MySQL
+    return name
+
+
+def dml_reads_target(toks: list[tr.Tok]) -> list[tr.Tok]:
+    """MySQL error 1093: UPDATE / DELETE whose subquery reads the table being changed
+    (DELETE FROM t WHERE id = (SELECT MAX(id) FROM t)). Allowed when that read sits in
+    a derived table (FROM (SELECT .. FROM t) x), which MySQL materializes first."""
+    target = _dml_target(toks)
+    if not target:
+        return toks
+    for k, t in enumerate(toks):
+        if _ident(t) != target:
+            continue
+        p = tr.prev_sig(toks, k)
+        if p < 0 or not toks[p].is_word("FROM", "JOIN"):
+            continue
+        depth, derived, inside = 0, False, False
+        for j in range(k - 1, -1, -1):            # walk out through the enclosing parentheses
+            if toks[j].is_punct(")"):
+                depth += 1
+            elif toks[j].is_punct("("):
+                if depth:
+                    depth -= 1
+                    continue
+                first = tr.next_sig(toks, j)
+                if first < len(toks) and toks[first].is_word("SELECT", "WITH"):
+                    inside = True
+                    before = tr.prev_sig(toks, j)
+                    if before >= 0 and (toks[before].is_word("FROM", "JOIN") or toks[before].is_punct(",")):
+                        derived = True
+        if inside and not derived:
+            raise tr.UnsupportedSQL(
+                f"Not valid in MySQL 8: you can't specify target table '{target}' for update in "
+                "FROM clause (MySQL error 1093). Wrap the subquery in a derived table: "
+                f"... IN (SELECT id FROM (SELECT id FROM {target} ...) AS x).")
+    return toks
+
+
+PRE_RULES: list = [dml_reads_target, cte_self_reference, distinct_order_by, typed_literals, text_arithmetic,
                    datetime_literals, boolean_arithmetic]
 POST_RULES: list = [case_text_branches]
 

@@ -400,32 +400,18 @@ tests/                     run_all.py, compat/, mysql_qa/
   Fresh agents with short self-contained briefs and short reports; parallel writers
   get separate files; verify their claims by comparing actual results to expected.
 
-## RESUME HERE (2026-12-01, stopped mid-work)
-Deep QA ran (3 agents, ~1170 queries; files and minimal repros in tests/mysql_qa/deep/).
-WIP commit (NOT pushed, NOT copied to the main folder, full suite NOT yet run on it):
-DATE '..' + INTERVAL; DATE()/CAST AS DATE/DATETIME via _my_date/_my_timestamp ('20240131',
-invalid -> NULL); CAST text AS SIGNED/DECIMAL by leading number; collation
-nocase.noaccent; LEAST/GREATEST by collation; DOUBLE -> text without '.0' (CONCAT,
-GROUP_CONCAT); integer literals next to + - * (and SELECT-list items in WITH RECURSIVE)
--> BIGINT. Each was checked against the server by hand.
-Next: run tests/run_all.py and diff_file.py on the deep/*.sql files; fix regressions;
-then commit, copy changed sqlpad/ files to the main folder, push. Still to fix:
-DATE_ADD(NULL, ..) (cast_to_type error), DATE_FORMAT(x, NULL / '') -> NULL, ROLLUP tie
-order with a user ORDER BY (append GROUPING keys), GROUP_CONCAT() OVER and bad INTERVAL /
-EXTRACT units (DAYS, dow) should be rejected, JOIN USING column order for SELECT *,
-lateral-alias lint uses all tables' columns, TIME + INTERVAL -> NULL, DATETIME(3) text.
-
-## RESUME HERE (2026-12-02, usage limit)
-Branch claude/mysql-project-setup-673866 has today's verified work (run_all ALL OK; NOT yet
-pushed, NOT copied to the main folder): schema hook (semantics.prepare/SCHEMA/TABLES), text
-as numbers, precision.py (/ and AVG scale), CSV decimals -> DECIMAL (catalog), ROLLUP order /
-USING * order / window + duplicate-column rejections (merged agent branch), reserved-word
-aliases (names.reserved_aliases, 262 words from the server), CTE without RECURSIVE,
-DISTINCT + ORDER BY (3065), CAST(5/2 AS SIGNED) = 3, TRUE + TRUE, IF('a',..), DECIMAL clamp.
-Two fix agents were STOPPED mid-work; their worktree branches may hold partial commits:
-  worktree-agent-ab7e72679b293a242 (dates; must also fix: d + INTERVAL 30 DAY and
-  + INTERVAL 1 MONTH in ONE query return the same value - DuckDB merges the calls)
-  worktree-agent-ac6767341592ec84a (DDL/DML: INT column rounding of c/2, AUTO_INCREMENT burnt
-  by failed inserts, transactions after an error / implicit commits, error 1093, ...)
-Next: inspect both branches (git log), merge what passes run_all, finish the rest, run the
-deep/*.sql differentials, then copy changed sqlpad/ files to the main folder and push.
+## Status after the deep-QA round (2026-12-02)
+Deep QA: ~2,800 statements written by QA agents, all in tests/mysql_qa/deep/*.sql; run any of
+them with tests/mysql_qa/diff_file.py (SQLPad vs MySQL 8.0.46). Differences left:
+aggregates 5, dates 28, windows/joins/strings 8, takehome 6, ddl_dml 118 (mostly the known
+ALTER/REPLACE refusals and the SELECTs after them). Fixed and verified this round, among others:
+schema hook (semantics.prepare -> SCHEMA / TABLES); text as numbers; precision.py (/ and AVG
+scale, also OVER and inside CONCAT); CSV decimals load as DECIMAL; CAST/DATE() text rules;
+INTERVAL calls no longer merged by DuckDB; ROLLUP / USING * order; reserved-word aliases
+(262 words); CTE without RECURSIVE; DISTINCT + ORDER BY (3065); error 1093; window-call,
+duplicate-column and temporal-unit rejections; booleans in arithmetic; DECIMAL clamp.
+Known gaps worth doing next: INSERT IGNORE conversions; transactions after an error and
+implicit commits (DDL/TRUNCATE); REPLACE / ON DUPLICATE KEY with several unique keys; ALTER
+forms; DESCRIBE / information_schema in MySQL style; ROUND of a declared DOUBLE column
+(half to even); TIME + INTERVAL; DATETIME(n) text; text form of GREATEST(dtm, 'text') and
+IFNULL(dtm, 'text'); 'ss' = 'ß'; ~0 unsigned; DATEDIFF - DENSE_RANK (1690).
