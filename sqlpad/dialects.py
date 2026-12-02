@@ -31,6 +31,7 @@ class Dialect:
     lint: Callable[[object, str], "str | None"] | None = None   # why the source engine rejects it
     cheatsheet: str = ""
     explain_error: Callable[[str], str] | None = None    # add what the engine error means here
+    prepare: Callable[[object, str], None] | None = None   # look at the schema before translating
     server: bool = False                                  # runs on a real MySQL server (server.py)
 
     def apply(self, con) -> None:
@@ -79,6 +80,7 @@ _MYSQL = Dialect(
     session=_mysql.SESSION,
     translate=_mysql.build_translator(),
     lint=_mysql.lint.check,
+    prepare=_mysql.semantics.prepare,
     explain_error=_mysql.lint.explain_error,
     register=_mysql.register,
     prelude=_mysql.prelude(),

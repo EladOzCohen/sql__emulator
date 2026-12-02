@@ -25,7 +25,7 @@ _CALL = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\(")
 _APPROX_FUNCS = {
     "SQRT", "POW", "POWER", "EXP", "LN", "LOG", "LOG2", "LOG10", "RAND", "RANDOM", "PI",
     "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "DEGREES", "RADIANS",
-    "STD", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP",
+    "STD", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP", "_MY_NUM",
 }
 
 
@@ -535,7 +535,10 @@ def text_number_compare(toks: list[tr.Tok]) -> list[tr.Tok]:
 
 
 # a bound such as '2024-01-31' is already midnight, which is what MySQL compares with
-PRELUDE: list[str] = []
+PRELUDE: list[str] = [
+    # text -> its leading number as MySQL reads it ('5 apples' -> 5, 'abc' -> 0, NULL -> NULL)
+    "CREATE OR REPLACE TEMP MACRO _my_num(x) AS " + _TEXT_NUM.format(x="x"),
+]
 HANDLERS: dict = {
     "ROUND": _h_round,
     "CAST": _h_cast,
@@ -598,6 +601,149 @@ def bigint_literals(toks: list[tr.Tok]) -> list[tr.Tok]:
     return out
 
 
+# --------------------------------------------------------------------------- #
+#  Text used as a number: '10' + '5', text_col + 1, SUM(text_col), DATE_FORMAT(..) + 0
+# --------------------------------------------------------------------------- #
+# MySQL turns the text into its leading number ('5 apples' -> 5, 'abc' -> 0); DuckDB has
+# no VARCHAR arithmetic at all. Which columns are text is known from the schema: the
+# dialect's prepare() fills SCHEMA (column -> types, for the tables the statement names)
+# right before translating.
+SCHEMA: dict[str, set[str]] = {}
+
+
+def prepare(con, statement: str) -> None:
+    global SCHEMA
+    SCHEMA = {}
+    words = {w.lower() for w in re.findall(r"[^\W\d][\w$]*", statement)}
+    try:
+        rows = con.execute("SELECT lower(table_name), lower(column_name), data_type "
+                           "FROM duckdb_columns() WHERE NOT internal").fetchall()
+    except Exception:  # noqa: BLE001 - a hint only: without it nothing is rewritten
+        return
+    for table, column, data_type in rows:
+        if table in words:
+            SCHEMA.setdefault(column, set()).add(data_type)
+
+
+_TEXT_FUNCS = {"DATE_FORMAT", "TIME_FORMAT", "CONCAT", "CONCAT_WS", "SUBSTRING", "SUBSTR",
+               "MID", "LEFT", "RIGHT", "LPAD", "RPAD", "TRIM", "LTRIM", "RTRIM", "REPLACE",
+               "REVERSE", "UPPER", "LOWER", "UCASE", "LCASE", "SUBSTRING_INDEX", "FORMAT",
+               "MONTHNAME", "DAYNAME", "REGEXP_SUBSTR", "REGEXP_REPLACE", "ELT", "REPEAT"}
+_NUM_FN = "_my_num"
+# functions whose first argument MySQL reads as a number
+_NUMERIC_FIRST_ARG = {"SUM", "AVG", "ABS", "FLOOR", "CEIL", "CEILING", "SIGN", "SQRT", "EXP",
+                      "LN", "LOG10", "LOG2", "ROUND", "TRUNCATE", "POW", "POWER", "STD",
+                      "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP"}
+
+
+def _textual(toks, a: int, b: int) -> bool:
+    """toks[a..b] (significant ends) is a text literal, a text column or a text function."""
+    sig = [t for t in toks[a:b + 1] if t.kind not in (tr.WS, tr.COMMENT)]
+    if not sig:
+        return False
+    if len(sig) == 1 and sig[0].kind == tr.STR:
+        # X'41' / b'101' are a number already (the prefix is a word glued to the quote)
+        return not (a > 0 and toks[a - 1].kind == tr.WORD and toks[a - 1].text.upper() in ("X", "B"))
+    if sig[0].kind == tr.WORD and len(sig) > 2 and sig[1].is_punct("(") and sig[-1].is_punct(")"):
+        return sig[0].upper in _TEXT_FUNCS and tr.match_paren(sig, 1) == len(sig) - 1
+    names = sig[::2]
+    if all(t.kind in (tr.WORD, tr.BQ, tr.DQ) for t in names) and \
+            all(t.is_punct(".") for t in sig[1::2]) and len(sig) % 2 == 1:
+        last = names[-1]
+        name = (last.value if last.kind in (tr.BQ, tr.DQ) and last.value else last.text).lower()
+        return SCHEMA.get(name) == {"VARCHAR"}
+    return False
+
+
+def text_arithmetic(toks: list[tr.Tok]) -> list[tr.Tok]:
+    if not SCHEMA and not any(t.kind == tr.STR for t in toks):
+        return toks
+    wraps: set[tuple[int, int]] = set()
+    bools: set[tuple[int, int]] = set()             # text used as a condition: number <> 0
+    between: list[int] = []                          # paren depths of BETWEENs awaiting AND
+    depth = 0
+    for k, t in enumerate(toks):
+        if t.is_punct("("):
+            depth += 1
+        elif t.is_punct(")"):
+            depth -= 1
+        elif t.is_word("BETWEEN"):
+            between.append(depth)
+            continue
+        elif between and between[-1] == depth and t.kind == tr.WORD and t.text.strip().upper() == "AND":
+            between.pop()                            # x BETWEEN a AND b: not a logical AND
+            continue
+        is_op = (t.kind == tr.PUNCT and t.text in ("+", "-", "*", "/", "%")) or t.is_word("DIV", "MOD")
+        if is_op:
+            r = tr.next_sig(toks, k)
+            l_end = tr.prev_sig(toks, k)
+            back = [l_end]                          # INTERVAL 1 DAY + '2018-12-31'
+            for _ in range(3):
+                back.append(tr.prev_sig(toks, back[-1]) if back[-1] >= 0 else -1)
+            near_interval = (r < len(toks) and toks[r].is_word("INTERVAL")) or \
+                any(j >= 0 and toks[j].is_word("INTERVAL") for j in back)
+            if near_interval:
+                continue
+            if l_end >= 0:
+                l_start = tr.primary_start(toks, k)
+                if l_start >= 0 and _textual(toks, l_start, l_end):
+                    wraps.add((l_start, l_end))
+            if r < len(toks):
+                r_end = tr.primary_end(toks, r) - 1
+                if r_end >= r and _textual(toks, r, r_end):
+                    wraps.add((r, r_end))
+        elif (t.kind == tr.WORD and t.text.strip().upper() in ("OR", "AND", "XOR")) or t.is_punct("||", "&&"):   # 'a' || 'b' is OR in MySQL: text -> number
+            l_end, r = tr.prev_sig(toks, k), tr.next_sig(toks, k)
+            if l_end >= 0:
+                l_start = tr.primary_start(toks, k)
+                before = tr.prev_sig(toks, l_start) if l_start >= 0 else -1
+                if l_start >= 0 and _bool_edge(toks, before) and _textual(toks, l_start, l_end):
+                    bools.add((l_start, l_end))
+            if r < len(toks):
+                r_end = tr.primary_end(toks, r) - 1
+                after = tr.next_sig(toks, r_end) if r_end >= r else len(toks)
+                if r_end >= r and _bool_edge(toks, after) and _textual(toks, r, r_end):
+                    bools.add((r, r_end))
+        elif t.kind == tr.WORD and t.upper in _NUMERIC_FIRST_ARG:
+            o = tr.next_sig(toks, k)
+            if o < len(toks) and toks[o].is_punct("("):
+                c = tr.match_paren(toks, o)
+                if c < 0:
+                    continue
+                depth, comma = 0, c                    # the first argument ends at a comma
+                for j in range(o + 1, c):
+                    if toks[j].is_punct("(", "[", "{"):
+                        depth += 1
+                    elif toks[j].is_punct(")", "]", "}"):
+                        depth -= 1
+                    elif depth == 0 and toks[j].is_punct(","):
+                        comma = j
+                        break
+                a, b = tr.next_sig(toks, o), tr.prev_sig(toks, comma)
+                if a <= b and _textual(toks, a, b):
+                    wraps.add((a, b))
+    if not wraps and not bools:
+        return toks
+    out = list(toks)
+    spans = [(a, b, f"{_NUM_FN}(", ")") for a, b in wraps - bools]
+    spans += [(a, b, f"({_NUM_FN}(", ") <> 0)") for a, b in bools]
+    for a, b, head, tail in sorted(spans, reverse=True):   # right to left keeps indexes valid
+        out[a:b + 1] = tr.tokenize_plain(head) + out[a:b + 1] + tr.tokenize_plain(tail)
+    return out
+
+
+_BOOL_EDGES = {"OR", "AND", "XOR", "NOT", "WHERE", "ON", "HAVING", "WHEN", "THEN", "ELSE",
+               "SELECT", "FROM", "AS", "END", "ORDER", "GROUP", "LIMIT", "UNION"}
+
+
+def _bool_edge(toks, i: int) -> bool:
+    """toks[i] ends / starts a whole boolean operand (not part of a comparison)."""
+    if i < 0 or i >= len(toks):
+        return True
+    t = toks[i]
+    return (t.kind == tr.WORD and t.text.strip().upper() in _BOOL_EDGES) or t.is_punct("(", ")", ",", ";")
+
+
 def typed_literals(toks: list[tr.Tok]) -> list[tr.Tok]:
     """DATE '2024-01-31' / TIMESTAMP '...' -> one CAST(...) primary, so later rules
     (d + INTERVAL 1 DAY, comparisons) treat the whole literal as one value."""
@@ -618,7 +764,7 @@ def typed_literals(toks: list[tr.Tok]) -> list[tr.Tok]:
     return out
 
 
-PRE_RULES: list = [typed_literals, datetime_literals, boolean_arithmetic]
+PRE_RULES: list = [typed_literals, text_arithmetic, datetime_literals, boolean_arithmetic]
 POST_RULES: list = [case_text_branches]
 
 

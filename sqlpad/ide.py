@@ -271,6 +271,15 @@ class _SortItem(QTableWidgetItem):
             return self.text() < other.text()
 
 
+def _cell_text(value, mysql_numbers: bool) -> str:
+    """Text of one result cell; MySQL shows a whole DOUBLE as 2, not 2.0."""
+    if value is None:
+        return "NULL"
+    if mysql_numbers and isinstance(value, float) and value.is_integer() and abs(value) < 1e15:
+        return str(int(value)) if value or str(value)[0] != "-" else "-0"
+    return str(value)
+
+
 def _looks_numeric(text: str) -> bool:
     try:
         float(text)
@@ -314,7 +323,7 @@ class ResultsTable(QTableWidget):
         header.customContextMenuRequested.connect(self._header_menu)
 
     # ---- content ------------------------------------------------------------ #
-    def set_result(self, columns, rows) -> None:
+    def set_result(self, columns, rows, mysql_numbers: bool = False) -> None:
         self.clear()
         self._headers = [str(c) for c in columns]
         self._sort = None
@@ -324,7 +333,7 @@ class ResultsTable(QTableWidget):
         null_color = QColor("#777777")
         for r, row in enumerate(rows):
             for c, val in enumerate(row):
-                item = _SortItem("NULL" if val is None else str(val), _sort_key(val))
+                item = _SortItem(_cell_text(val, mysql_numbers), _sort_key(val))
                 if val is None:
                     item.setForeground(null_color)
                 self.setItem(r, c, item)
@@ -871,7 +880,8 @@ class IdeWindow(QMainWindow):
 
     def _show_result(self, columns, rows, cap: int = None) -> None:
         cap = cap or _ROW_CAP
-        self.table.set_result(columns, rows[:cap])
+        self.table.set_result(columns, rows[:cap],
+                              mysql_numbers=self.dialect.key in ("mysql", "mysql_server"))
 
     def _clear_table(self) -> None:
         self.table.clear_result()

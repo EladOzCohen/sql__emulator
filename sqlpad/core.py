@@ -83,6 +83,11 @@ def run_statement(
     if is_server(con):
         return con.run(statement)
     sql = statement
+    if dialect is not None and dialect.prepare is not None:
+        try:
+            dialect.prepare(con, statement)     # e.g. which columns are text
+        except Exception:  # noqa: BLE001 - a hint only, never blocks a query
+            pass
     if dialect is not None and dialect.translate is not None:
         try:
             sql = dialect.translate(statement)

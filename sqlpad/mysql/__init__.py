@@ -41,7 +41,7 @@ def _load(name: str):
         return None
 
 
-from . import clauses, lint, names, rules, semantics  # noqa: E402  (plain modules, no dependencies on the others)
+from . import clauses, lint, names, precision, rules, semantics  # noqa: E402  (plain modules, no dependencies on the others)
 
 MODULES = tuple(m for m in (_load(n) for n in _MODULE_NAMES) if m is not None)
 
@@ -54,6 +54,7 @@ def build_translator() -> Translator:
     t.post_rules.extend(rules.POST_RULES)
     t.add_handlers(semantics.HANDLERS)
     t.pre_rules.extend(semantics.PRE_RULES)
+    t.pre_rules.extend(precision.PRE_RULES)      # after text_arithmetic: _my_num(..) stays DOUBLE
     t.post_rules.extend(semantics.POST_RULES)
     for m in MODULES:
         t.add_handlers(m.HANDLERS)
@@ -66,7 +67,7 @@ def build_translator() -> Translator:
 
 
 def prelude() -> list[str]:
-    out: list[str] = []
+    out: list[str] = list(semantics.PRELUDE)
     for m in MODULES:
         out.extend(m.PRELUDE)
     return out
