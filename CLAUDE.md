@@ -414,3 +414,18 @@ DATE_ADD(NULL, ..) (cast_to_type error), DATE_FORMAT(x, NULL / '') -> NULL, ROLL
 order with a user ORDER BY (append GROUPING keys), GROUP_CONCAT() OVER and bad INTERVAL /
 EXTRACT units (DAYS, dow) should be rejected, JOIN USING column order for SELECT *,
 lateral-alias lint uses all tables' columns, TIME + INTERVAL -> NULL, DATETIME(3) text.
+
+## RESUME HERE (2026-12-02, usage limit)
+Branch claude/mysql-project-setup-673866 has today's verified work (run_all ALL OK; NOT yet
+pushed, NOT copied to the main folder): schema hook (semantics.prepare/SCHEMA/TABLES), text
+as numbers, precision.py (/ and AVG scale), CSV decimals -> DECIMAL (catalog), ROLLUP order /
+USING * order / window + duplicate-column rejections (merged agent branch), reserved-word
+aliases (names.reserved_aliases, 262 words from the server), CTE without RECURSIVE,
+DISTINCT + ORDER BY (3065), CAST(5/2 AS SIGNED) = 3, TRUE + TRUE, IF('a',..), DECIMAL clamp.
+Two fix agents were STOPPED mid-work; their worktree branches may hold partial commits:
+  worktree-agent-ab7e72679b293a242 (dates; must also fix: d + INTERVAL 30 DAY and
+  + INTERVAL 1 MONTH in ONE query return the same value - DuckDB merges the calls)
+  worktree-agent-ac6767341592ec84a (DDL/DML: INT column rounding of c/2, AUTO_INCREMENT burnt
+  by failed inserts, transactions after an error / implicit commits, error 1093, ...)
+Next: inspect both branches (git log), merge what passes run_all, finish the rest, run the
+deep/*.sql differentials, then copy changed sqlpad/ files to the main folder and push.

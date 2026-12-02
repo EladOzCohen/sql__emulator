@@ -204,6 +204,18 @@ def clauses(q):
     q.expect("WITH RECURSIVE f(n, fact) AS (SELECT 1, 1 UNION ALL SELECT n + 1, fact * (n + 1) FROM f WHERE n < 15) "
              "SELECT MAX(fact) FROM f", [(1307674368000,)])
     q.expect_error("SELECT user_id * 2 AS d FROM users WHERE d > 4")
+    q.expect("SELECT CAST(5 / 2 AS SIGNED), CAST(1/2 AS SIGNED), CAST(2.5e0 AS SIGNED), CAST(-2.5 AS SIGNED)",
+             [(3, 1, 2, -3)])
+    q.expect("SELECT TRUE + TRUE, 1 + TRUE, TRUE * 5, IF('a', 1, 2), IF('1', 1, 2)", [(2, 2, 5, 2, 1)])
+    q.expect("SELECT CONCAT(AVG(amount) OVER (), '') FROM transactions WHERE tx_id = 1", [("100.000000",)])
+    q.expect("SELECT COUNT(*) AS `rank`, 1 status, 2 AS name, 3 month FROM users", [(7, 1, 2, 3)])
+    q.expect_error("SELECT COUNT(*) lines FROM users")
+    q.expect_error("SELECT 1 AS rank")
+    q.expect_error("SELECT 1 member")
+    q.expect_error("WITH a AS (SELECT 1 n UNION ALL SELECT n + 1 FROM a WHERE n < 3) SELECT n FROM a")
+    q.expect("WITH users AS (SELECT * FROM users WHERE country = 'il') SELECT COUNT(*) FROM users", [(3,)])
+    q.expect_error("SELECT DISTINCT user_id FROM transactions ORDER BY created_at")
+    q.expect("SELECT DISTINCT t.user_id AS u FROM transactions t WHERE t.user_id < 3 ORDER BY u", [(1,), (2,)])
     q.expect("SELECT user_id FROM users ORDER BY FIELD(user_id, 3, 1) DESC, user_id LIMIT 2", [(1,), (3,)])
     q.expect("SELECT referrer_id FROM users ORDER BY referrer_id LIMIT 1", [(None,)])
     q.expect("SELECT referrer_id FROM users ORDER BY referrer_id DESC LIMIT 1", [(3,)])

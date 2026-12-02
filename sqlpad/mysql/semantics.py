@@ -108,8 +108,11 @@ def _cast(expr: str, target: str) -> str | None:
     # text is read like MySQL: its leading number ('12abc' -> 12, 'abc' -> 0, '1.9' -> 1 for
     # SIGNED), dates in any MySQL spelling ('20240131', '2024/1/5'), invalid dates -> NULL
     if re.fullmatch(r"(SIGNED|UNSIGNED)( INTEGER| INT)?", kind):
-        return _text_or(expr, f"CAST({_text_prefix(expr, r'^\s*[+-]?\d+')} AS BIGINT)",
-                        f"CAST({expr} AS BIGINT)")
+        # an exact value (5/2 is DECIMAL in MySQL) rounds half away from zero; a DOUBLE
+        # (2.5e0, SQRT(..)) rounds half to even, which DuckDB's CAST already does
+        number = (f"CAST({expr} AS BIGINT)" if _approximate(expr)
+                  else f"CAST(system.main.round(CAST({expr} AS DECIMAL(38, 10))) AS BIGINT)")
+        return _text_or(expr, f"CAST({_text_prefix(expr, r'^\s*[+-]?\d+')} AS BIGINT)", number)
     m = re.fullmatch(r"(DECIMAL|DEC|NUMERIC)( ?\( ?\d+ ?(, ?\d+ ?)?\))?", kind)
     if m:
         digits = re.findall(r"\d+", m.group(2) or "")
@@ -627,9 +630,12 @@ def bigint_literals(toks: list[tr.Tok]) -> list[tr.Tok]:
 SCHEMA: dict[str, set[str]] = {}
 
 
+TABLES: set[str] = set()                 # tables (and views) named in the statement
+
+
 def prepare(con, statement: str) -> None:
-    global SCHEMA
-    SCHEMA = {}
+    global SCHEMA, TABLES
+    SCHEMA, TABLES = {}, set()
     words = {w.lower() for w in re.findall(r"[^\W\d][\w$]*", statement)}
     try:
         rows = con.execute("SELECT lower(table_name), lower(column_name), data_type "
@@ -639,6 +645,7 @@ def prepare(con, statement: str) -> None:
     for table, column, data_type in rows:
         if table in words:
             SCHEMA.setdefault(column, set()).add(data_type)
+            TABLES.add(table)
 
 
 _TEXT_FUNCS = {"DATE_FORMAT", "TIME_FORMAT", "CONCAT", "CONCAT_WS", "SUBSTRING", "SUBSTR",
@@ -671,11 +678,25 @@ def _textual(toks, a: int, b: int) -> bool:
     return False
 
 
+def _boolean(toks, a: int, b: int) -> bool:
+    """TRUE / FALSE or a BOOLEAN column: MySQL computes with them as 1 / 0."""
+    sig = [t for t in toks[a:b + 1] if t.kind not in (tr.WS, tr.COMMENT)]
+    if len(sig) == 1 and sig[0].is_word("TRUE", "FALSE"):
+        return True
+    names = sig[::2]
+    if sig and all(t.kind in (tr.WORD, tr.BQ, tr.DQ) for t in names) and             all(t.is_punct(".") for t in sig[1::2]) and len(sig) % 2 == 1:
+        last = names[-1]
+        name = (last.value if last.kind in (tr.BQ, tr.DQ) and last.value else last.text).lower()
+        return SCHEMA.get(name) == {"BOOLEAN"}
+    return False
+
+
 def text_arithmetic(toks: list[tr.Tok]) -> list[tr.Tok]:
-    if not SCHEMA and not any(t.kind == tr.STR for t in toks):
+    if not SCHEMA and not any(t.kind == tr.STR or t.is_word("TRUE", "FALSE") for t in toks):
         return toks
     wraps: set[tuple[int, int]] = set()
     bools: set[tuple[int, int]] = set()             # text used as a condition: number <> 0
+    ints: set[tuple[int, int]] = set()              # TRUE / a BOOLEAN column in arithmetic: 1 / 0
     between: list[int] = []                          # paren depths of BETWEENs awaiting AND
     depth = 0
     for k, t in enumerate(toks):
@@ -704,10 +725,14 @@ def text_arithmetic(toks: list[tr.Tok]) -> list[tr.Tok]:
                 l_start = tr.primary_start(toks, k)
                 if l_start >= 0 and _textual(toks, l_start, l_end):
                     wraps.add((l_start, l_end))
+                elif l_start >= 0 and _boolean(toks, l_start, l_end):
+                    ints.add((l_start, l_end))
             if r < len(toks):
                 r_end = tr.primary_end(toks, r) - 1
                 if r_end >= r and _textual(toks, r, r_end):
                     wraps.add((r, r_end))
+                elif r_end >= r and _boolean(toks, r, r_end):
+                    ints.add((r, r_end))
         elif (t.kind == tr.WORD and t.text.strip().upper() in ("OR", "AND", "XOR")) or t.is_punct("||", "&&"):   # 'a' || 'b' is OR in MySQL: text -> number
             l_end, r = tr.prev_sig(toks, k), tr.next_sig(toks, k)
             if l_end >= 0:
@@ -738,10 +763,25 @@ def text_arithmetic(toks: list[tr.Tok]) -> list[tr.Tok]:
                 a, b = tr.next_sig(toks, o), tr.prev_sig(toks, comma)
                 if a <= b and _textual(toks, a, b):
                     wraps.add((a, b))
-    if not wraps and not bools:
+                elif a <= b and _boolean(toks, a, b):
+                    ints.add((a, b))
+        elif t.is_word("IF"):                           # IF('a', 1, 2): text condition -> number <> 0
+            o = tr.next_sig(toks, k)
+            if o < len(toks) and toks[o].is_punct("("):
+                c = tr.match_paren(toks, o)
+                args = tr.split_args(toks, o + 1, c) if c > 0 else []
+                if len(args) == 3:
+                    a = tr.next_sig(toks, o)
+                    b = a + len(args[0]) - 1
+                    while b > a and toks[b].kind in (tr.WS, tr.COMMENT):
+                        b -= 1
+                    if _textual(toks, a, b):
+                        bools.add((a, b))
+    if not wraps and not bools and not ints:
         return toks
     out = list(toks)
     spans = [(a, b, f"{_NUM_FN}(", ")") for a, b in wraps - bools]
+    spans += [(a, b, "CAST(", " AS INTEGER)") for a, b in ints]
     spans += [(a, b, f"({_NUM_FN}(", ") <> 0)") for a, b in bools]
     for a, b, head, tail in sorted(spans, reverse=True):   # right to left keeps indexes valid
         out[a:b + 1] = tr.tokenize_plain(head) + out[a:b + 1] + tr.tokenize_plain(tail)
@@ -780,7 +820,114 @@ def typed_literals(toks: list[tr.Tok]) -> list[tr.Tok]:
     return out
 
 
-PRE_RULES: list = [typed_literals, text_arithmetic, datetime_literals, boolean_arithmetic]
+def _ident(t) -> str | None:
+    if t.kind in (tr.BQ, tr.DQ):
+        return (t.value or "").lower()
+    return t.text.lower() if t.kind == tr.WORD else None
+
+
+def cte_self_reference(toks: list[tr.Tok]) -> list[tr.Tok]:
+    """WITH a AS (... FROM a ...) without RECURSIVE: in MySQL the inner `a` is not the
+    CTE but a table of that name; when there is none, error 1146."""
+    w = tr.next_sig(toks, -1)
+    if w >= len(toks) or not toks[w].is_word("WITH"):
+        return toks
+    i = tr.next_sig(toks, w)
+    if i < len(toks) and toks[i].is_word("RECURSIVE"):
+        return toks
+    while i < len(toks):
+        name = _ident(toks[i])
+        j = tr.next_sig(toks, i)
+        if j < len(toks) and toks[j].is_punct("("):           # column list
+            j = tr.next_sig(toks, tr.match_paren(toks, j))
+        if name is None or j >= len(toks) or not toks[j].is_word("AS"):
+            return toks
+        o = tr.next_sig(toks, j)
+        if o >= len(toks) or not toks[o].is_punct("("):
+            return toks
+        c = tr.match_paren(toks, o)
+        if c < 0:
+            return toks
+        for k in range(o + 1, c):
+            if _ident(toks[k]) == name:
+                p = tr.prev_sig(toks, k)
+                if p >= 0 and toks[p].is_word("FROM", "JOIN") and name not in TABLES:
+                    raise tr.UnsupportedSQL(
+                        f"Not valid in MySQL 8: the CTE '{name}' refers to itself, which needs "
+                        f"WITH RECURSIVE (MySQL error 1146: Table '{name}' doesn't exist).")
+        n = tr.next_sig(toks, c)
+        if n < len(toks) and toks[n].is_punct(","):
+            i = tr.next_sig(toks, n)
+            continue
+        return toks
+    return toks
+
+
+def distinct_order_by(toks: list[tr.Tok]) -> list[tr.Tok]:
+    """SELECT DISTINCT a FROM t ORDER BY b: MySQL error 3065 when b is not selected."""
+    first = tr.next_sig(toks, -1)
+    if first >= len(toks) or not toks[first].is_word("SELECT"):
+        return toks
+    d = tr.next_sig(toks, first)
+    if d >= len(toks) or not toks[d].is_word("DISTINCT"):
+        return toks
+    depth, items, start, order_at, end_select = 0, [], tr.next_sig(toks, d), None, None
+    for k in range(start, len(toks)):
+        t = toks[k]
+        if t.is_punct("("):
+            depth += 1
+        elif t.is_punct(")"):
+            depth -= 1
+        elif depth == 0:
+            if t.is_word("UNION", "INTERSECT", "EXCEPT"):
+                return toks
+            if end_select is None and (t.is_punct(",") or t.is_word("FROM")):
+                items.append(toks[start:k])
+                start = k + 1
+                if t.is_word("FROM"):
+                    end_select = k
+            elif t.is_word("ORDER") and order_at is None:
+                order_at = k
+    if order_at is None or end_select is None:
+        return toks
+    names = set()
+    for item in items:
+        sig = tr.strip(item)
+        if any(x.is_punct("*") for x in sig):
+            return toks                       # SELECT DISTINCT * / t.*: cannot tell
+        if sig:
+            names.add(_ident(sig[-1]))        # alias, or the column itself (t.col -> col)
+    b = tr.next_sig(toks, order_at)
+    if b >= len(toks) or not toks[b].is_word("BY"):
+        return toks
+    k = tr.next_sig(toks, b)
+    depth, cur = 0, []
+    for t in toks[k:] + [tr.Tok(tr.PUNCT, ",")]:
+        if t.is_punct("("):
+            depth += 1
+        elif t.is_punct(")"):
+            depth -= 1
+        if depth == 0 and (t.is_punct(",", ";") or t.is_word("LIMIT", "FOR")):
+            sig = [x for x in cur if x.kind not in (tr.WS, tr.COMMENT)]
+            if sig and sig[-1].is_word("ASC", "DESC"):
+                sig = sig[:-1]
+            plain = (sig and len(sig) % 2 == 1 and all(x.kind in (tr.WORD, tr.BQ, tr.DQ) for x in sig[::2])
+                     and all(x.is_punct(".") for x in sig[1::2]))
+            if plain and _ident(sig[-1]) not in names:
+                raise tr.UnsupportedSQL(
+                    f"Not valid in MySQL 8: with SELECT DISTINCT, ORDER BY {tr.text_of(sig)} must be "
+                    "one of the selected columns (MySQL error 3065). Add it to the SELECT list, or "
+                    "use GROUP BY.")
+            cur = []
+            if not t.is_punct(","):
+                break
+            continue
+        cur.append(t)
+    return toks
+
+
+PRE_RULES: list = [cte_self_reference, distinct_order_by, typed_literals, text_arithmetic,
+                   datetime_literals, boolean_arithmetic]
 POST_RULES: list = [case_text_branches]
 
 

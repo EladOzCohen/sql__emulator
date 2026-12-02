@@ -139,6 +139,14 @@ class _Parser:
         if tok.kind == tr.WORD and self.peek() is not None and self.peek().is_punct("("):
             name = tok.upper
             args = self.args()
+            if self.peek() is not None and self.peek().is_word("OVER"):   # AVG(x) OVER (...)
+                self.take()
+                if self.peek() is not None and self.peek().is_punct("("):
+                    self.args()
+                else:
+                    self.take()                     # a named WINDOW
+                if name not in ("SUM", "AVG", "MIN", "MAX", "COUNT"):
+                    raise _Unknown
             if name == "COUNT":
                 return 0
             if name in ("SUM", "MIN", "MAX", "ABS", "ANY_VALUE") and len(args) == 1:
