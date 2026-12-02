@@ -805,6 +805,8 @@ def _do_insert(c: _Cur) -> str:
                     else:
                         explicit_seen = True
 
+        if rows is not None:
+            _temporal_values(table, listed, rows)
         guard_source = (rows, query)
         prefix += _key_guards(table, listed, guard_source, mode, dup_used)
 
@@ -819,6 +821,29 @@ def _do_insert(c: _Cur) -> str:
     else:
         sql += f" {query}"
     return "; ".join(prefix + [sql + conflict])
+
+
+def _temporal_values(table: _Table, listed: list[str], rows: list[list[str]]) -> None:
+    """Text such as '20240229' or '2024/2/29 12:30' going into a DATE / DATETIME column:
+    MySQL reads every spelling it knows; DuckDB only ISO text. Rewritten in place."""
+    from .temporal import parse_temporal      # noqa: PLC0415  (temporal is a sibling module)
+
+    for at, name in enumerate(listed):
+        column = table.column(name)
+        kind = column.type.upper() if column is not None else ""
+        if kind != "DATE" and not kind.startswith("TIMESTAMP"):
+            continue
+        for r in rows:
+            value = tr.is_string_literal(tr.tokenize_plain(r[at]))
+            if value is None or re.fullmatch(r"\d{4}-\d\d-\d\d( \d\d:\d\d:\d\d(\.\d{1,6})?)?",
+                                             value):
+                continue
+            d = parse_temporal(value)
+            when = d.to_datetime() if d is not None else None
+            if when is None:
+                continue                        # not a date: DuckDB rejects it, as MySQL does
+            text = when.date().isoformat() if kind == "DATE" else when.isoformat(sep=" ")
+            r[at] = _lit(text)
 
 
 def _key_guards(table: _Table, listed: list[str], source, mode: str,

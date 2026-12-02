@@ -76,6 +76,26 @@ def _frac(text: str | None) -> int:
     return int((text or "").ljust(6, "0")[:6] or 0)
 
 
+_LEAD_DATE = re.compile(r"(\d{1,4})([^\w\s:])(\d{1,2})\2(\d{1,2})")
+_LEAD_TIME = re.compile(r"[ T]+(\d{1,2})(?::(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,6})\d*)?)?)?")
+
+
+def _leading_temporal(s: str) -> DT | None:
+    """A delimited date (and time) followed by junk: MySQL reads the leading value and
+    ignores the rest with a warning ('2024-01-31abc' -> 2024-01-31). Compact digit
+    forms with junk ('20240131abc') stay invalid, as in MySQL."""
+    m = _LEAD_DATE.match(s)
+    if not m or s[m.end():m.end() + 1].isdigit():
+        return None
+    d = DT(_year(m.group(1)), int(m.group(3)), int(m.group(4)))
+    tm = _LEAD_TIME.match(s, m.end())
+    if tm:
+        d.hour, d.minute, d.second = int(tm.group(1)), int(tm.group(2) or 0), int(tm.group(3) or 0)
+        d.micro = _frac(tm.group(4))
+        d.has_time = True
+    return d if _valid(d) else None
+
+
 def parse_temporal(text) -> DT | None:
     """Parse a MySQL date / datetime literal. None if it is not one."""
     if text is None:
@@ -83,6 +103,11 @@ def parse_temporal(text) -> DT | None:
     s = str(text).strip()
     if not s:
         return None
+    d = _parse_strict(s)
+    return d if d is not None else _leading_temporal(s)
+
+
+def _parse_strict(s: str) -> DT | None:
     d = DT()
     # split date / time on a space or 'T'
     m = re.match(r"^(\d[^\s]*?)(?:[ T]+(\d.*))?$", s)
@@ -393,11 +418,15 @@ def _as_dt(text) -> DT | None:
 
 
 def date_format(value, fmt) -> str | None:
+    if fmt is None or str(fmt) == "":           # MySQL: NULL (an empty format is NULL too)
+        return None
     d = _as_dt(value)
     return None if d is None else format_datetime(d, str(fmt))
 
 
 def time_format(value, fmt) -> str | None:
+    if fmt is None or str(fmt) == "":
+        return None
     tv = parse_any_time(value)
     if tv is None:
         return None
@@ -944,6 +973,15 @@ def f_subtime(x, t):
     return _add_time(x, t, -1)
 
 
+def f_time_plus(t, micros):
+    """A TIME value + an interval in microseconds: a TIME that may pass 24:00:00."""
+    tv = parse_time(t)
+    if tv is None or micros is None:
+        return None
+    total = tv.signed + int(micros)
+    return fmt_time(TV(total < 0, min(abs(total), _TIME_MAX_US)))
+
+
 def f_timediff(a, b):
     da, db = parse_temporal(a), parse_temporal(b)
     if da is not None and db is not None and da.has_time and db.has_time:
@@ -1003,11 +1041,14 @@ _COMPOUND = {
     "YEAR_MONTH": ("YEAR", "MONTH"),
 }
 _TIME_UNITS = {"MICROSECOND", "SECOND", "MINUTE", "HOUR"}
+# MySQL still accepts the ODBC spellings SQL_TSI_DAY ... (not SQL_TSI_MICROSECOND)
+_TSI = {f"SQL_TSI_{u}": u for u in ("SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH",
+                                     "QUARTER", "YEAR")}
 
 
 def unit_has_time(unit: str) -> bool:
     """True if adding this unit can produce a time part (result is a DATETIME)."""
-    unit = unit.upper()
+    unit = _TSI.get(unit.upper(), unit.upper())
     if unit in _COMPOUND:
         return any(u in _TIME_UNITS for u in _COMPOUND[unit])
     return unit in _TIME_UNITS
@@ -1185,6 +1226,8 @@ def register(con) -> None:
     u("_my_extract", f_extract, [V, V], B)
     u("_my_iv_part", iv_part, [V, V, B], B)
     u("_my_tonum", to_number, [V], D)
+    u("_my_ivint", iv_int, [V], B)
+    u("_my_time_plus", f_time_plus, [V, B], V)
 
 
 def _vc(arg: str) -> str:
@@ -1246,7 +1289,7 @@ PRELUDE += [
 # --------------------------------------------------------------------------- #
 #  Call handlers (syntax a macro cannot express)
 # --------------------------------------------------------------------------- #
-_ALL_UNITS = _SINGLE_UNITS | set(_COMPOUND)
+_ALL_UNITS = _SINGLE_UNITS | set(_COMPOUND) | set(_TSI)
 
 
 def find_unit(toks: list[tr.Tok], start: int) -> int | None:
@@ -1305,15 +1348,70 @@ def _ctor(unit: str, n: str) -> str:
     return f"{_SYS}to_microseconds(CAST(round({n}) AS BIGINT))"          # MICROSECOND
 
 
+_INT_PREFIX = re.compile(r"\s*[+-]?\d+")
+
+
+def iv_int(text) -> int | None:
+    """A text interval value for units other than SECOND: its leading integer, truncated
+    ('1.5' -> 1, '-1.9' -> -1, '1e2' -> 1, 'abc' -> 0), as MySQL reads it."""
+    if text is None:
+        return None
+    m = _INT_PREFIX.match(str(text))
+    return int(m.group()) if m else 0
+
+
+def _iv_number(expr: str, unit: str) -> str:
+    """SQL number of units in `INTERVAL expr unit` (before rounding)."""
+    lit = tr.is_string_literal(tr.tokenize_plain(expr))
+    if unit == "SECOND":                      # '1.5' SECOND is 1.5 seconds
+        return f"_my_tonum(CAST({expr} AS VARCHAR))"
+    if lit is not None:                       # a quoted value is truncated: '1.5' DAY = 1 day
+        return str(iv_int(lit))
+    return f"_my_ivn({expr})"                 # numbers round, text truncates: decided at run time
+
+
 def interval_sql(expr: str, unit: str, sign: int = 1) -> str:
     """DuckDB interval expression for MySQL `INTERVAL expr unit` (sign applied)."""
     s = "-" if sign < 0 else ""
+    unit = _TSI.get(unit, unit)
     if unit in _SINGLE_UNITS:
-        return "(" + _ctor(unit, f"{s}_my_tonum(CAST({expr} AS VARCHAR))") + ")"
+        return "(" + _ctor(unit, f"{s}{_iv_number(expr, unit)}") + ")"
     e = f"CAST({expr} AS VARCHAR)"
     parts = [_ctor(cu, f"{s}_my_iv_part({e}, '{unit}', {k})")
              for k, cu in enumerate(_COMPOUND[unit])]
     return "(" + " + ".join(parts) + ")"
+
+
+_DAY_OR_MORE = {"DAY", "WEEK", "MONTH", "QUARTER", "YEAR"}
+# translated calls whose value is a MySQL TIME (SQLPad keeps those as 'HH:MM:SS' text)
+_TIME_CALL = re.compile(r"(_my_time|_my_sec_to_time|_my_maketime|_my_timediff|_my_str_to_date_t"
+                        r"|_my_time_plus|sec_to_time|maketime|timediff|utc_time|curtime"
+                        r"|current_time)\s*\(", re.I)
+_CURTIME_TEXT = re.compile(r"strftime\(\s*current_localtimestamp\(\s*\)\s*,\s*'%H:%M:%S'\s*\)", re.I)
+
+
+def _whole(toks: list[tr.Tok], open_at: int) -> bool:
+    """Does the parenthesis at toks[open_at] close at the last token?"""
+    return tr.match_paren(toks, open_at) == len(toks) - 1
+
+
+def _is_time_value(text: str) -> bool:
+    """Is this (translated) operand statically a MySQL TIME value?"""
+    toks = [t for t in tr.tokenize_plain(text) if t.kind not in (tr.WS, tr.COMMENT)]
+    while len(toks) > 2 and toks[0].is_punct("(") and _whole(toks, 0):
+        toks = toks[1:-1]
+    if not toks:
+        return False
+    if len(toks) == 2 and toks[0].is_word("TIME") and toks[1].kind == tr.STR:
+        return True                                         # TIME '10:00:00'
+    flat = tr.text_of(toks)
+    if _CURTIME_TEXT.fullmatch(flat):
+        return True
+    if len(toks) > 2 and toks[0].kind == tr.WORD and toks[1].is_punct("(") and _whole(toks, 1):
+        if toks[0].is_word("CAST"):                         # CAST(x AS TIME)
+            return len(toks) > 4 and toks[-2].is_word("TIME") and toks[-3].is_word("AS")
+        return bool(_TIME_CALL.match(flat))
+    return False
 
 
 def _base_expr(arg: tr.Arg, timeful: bool):
@@ -1327,19 +1425,40 @@ def _base_expr(arg: tr.Arg, timeful: bool):
         if d.has_time or timeful:
             return f"_my_timestamp({q})", "ts"
         return f"_my_date({q})", "date"
+    if arg.text.strip().upper() == "NULL":
+        return "CAST(NULL AS DATE)", "date"
+    if _is_time_value(arg.text):
+        return arg.text, "time"
     return arg.text, "expr"
 
 
 def date_add_sql(base: tr.Arg, expr: str, unit: str, sign: int) -> str:
     """MySQL DATE_ADD semantics, with DATE vs DATETIME result typing."""
+    unit = _TSI.get(unit, unit)
     iv = interval_sql(expr, unit, sign)
     timeful = unit_has_time(unit)
     sql, kind = _base_expr(base, timeful)
+    # DuckDB holds INTERVAL 30 DAY = INTERVAL 1 MONTH (and 360 DAY = 12 MONTH) as equal, so
+    # `d + 30 days` and `d + 1 month` in one query were merged into one expression (common
+    # subexpressions) and both columns showed the same date. Months are therefore always
+    # added interval-first (`i + d`), days and smaller date-first (`d + i`): never equal.
+    months = all(u in ("MONTH", "QUARTER", "YEAR") for u in _COMPOUND.get(unit, (unit,)))
+
+    def add(x: str) -> str:
+        return f"{iv} + {x}" if months else f"{x} + {iv}"
+
+    if kind == "time":
+        text = f"CAST({sql} AS VARCHAR)"
+        if any(u in _DAY_OR_MORE for u in _COMPOUND.get(unit, (unit,))):
+            # TIME + days or more: MySQL puts the time on today's date (a DATETIME)
+            return f"({add(f'_my_timestamp2(CAST(current_date AS VARCHAR), {text})')})"
+        # TIME + hours / minutes / seconds stays a TIME, which may pass 24:00:00
+        return f"_my_time_plus({text}, CAST(round(epoch({iv}) * 1000000) AS BIGINT))"
     if kind in ("date", "ts"):
         if kind == "ts" or timeful:
-            return f"(CAST({sql} AS TIMESTAMP) + {iv})"
-        return f"CAST({sql} + {iv} AS DATE)"
-    macro = "_my_dadd_t" if timeful else "_my_dadd_d"
+            return f"_my_dt_range({add(f'CAST({sql} AS TIMESTAMP)')})"
+        return f"CAST(_my_dt_range({add(sql)}) AS DATE)"
+    macro = "_my_dadd_t" if timeful else ("_my_dadd_m" if months else "_my_dadd_d")
     return f"{macro}({sql}, {iv})"
 
 
@@ -1378,6 +1497,7 @@ def _h_timestampadd(args: list[tr.Arg]):
     if len(args) != 3:
         return None
     unit = _unit_word(args[0])
+    unit = _TSI.get(unit, unit)
     if unit is None or unit not in _SINGLE_UNITS:
         return None
     return date_add_sql(args[2], args[1].text, unit, 1)
@@ -1387,6 +1507,7 @@ def _h_timestampdiff(args: list[tr.Arg]):
     if len(args) != 3:
         return None
     unit = _unit_word(args[0])
+    unit = _TSI.get(unit, unit)
     if unit is None:
         return None
     return (f"_my_timestampdiff('{unit}', CAST({args[1].text} AS VARCHAR), "
@@ -1426,6 +1547,7 @@ def _h_extract(args: list[tr.Arg]):
     if k >= len(toks) or not toks[k].is_word("FROM"):
         return None
     unit = toks[0].text.upper()
+    unit = _TSI.get(unit, unit)
     rest = tr.text_of(toks[k + 1:])
     return f"_my_extract(CAST({rest} AS VARCHAR), '{unit}')"
 
@@ -1489,18 +1611,44 @@ HANDLERS = {
     "STR_TO_DATE": _h_str_to_date, "GET_FORMAT": _h_get_format, "EXTRACT": _h_extract,
 }
 
-# the argument as a DATETIME, whatever its type (one untyped body: see numeric.py)
-_AS_TS = ("(CASE WHEN typeof(d) = 'VARCHAR' THEN _my_timestamp(CAST(d AS VARCHAR)) "
+# A TIME column's type is only known when the query runs, and the result of the
+# macros below has one fixed type: a TIME that passes 24:00:00 (or MySQL's
+# today's-date DATETIME for TIME + days) cannot be returned from them.
+_TIME_COLUMN = ("error('SQLPad limitation: INTERVAL arithmetic on a TIME column. Use "
+                "ADDTIME(t, ''01:30:00'') / SUBTIME(t, ''00:15:00'') for hours, minutes and "
+                "seconds, or TIMESTAMP(CURDATE(), t) + INTERVAL n DAY for days and more.')")
+
+# the argument as a DATETIME, whatever its type (one untyped body: see numeric.py);
+# a result outside MySQL's years 1..9999 is NULL
+_AS_TS = ("_my_dt_range(CASE WHEN typeof(d) = 'VARCHAR' THEN _my_timestamp(CAST(d AS VARCHAR)) "
           "ELSE TRY_CAST(d AS TIMESTAMP) END + i)")
+# months: interval first (see date_add_sql: keeps 1 MONTH and 30 DAY apart)
+_AS_TS_M = ("_my_dt_range(i + CASE WHEN typeof(d) = 'VARCHAR' THEN _my_timestamp(CAST(d AS VARCHAR)) "
+            "ELSE TRY_CAST(d AS TIMESTAMP) END)")
+
+
+def _dadd_d_body(ts: str) -> str:
+    """Day-or-larger units: DATE stays DATE, DATETIME stays DATETIME, text stays text."""
+    return ("CASE WHEN typeof(d) = 'VARCHAR' "
+            "THEN cast_to_type(CASE WHEN length(CAST(d AS VARCHAR)) <= 10 "
+            f"THEN CAST(TRY_CAST({ts} AS DATE) AS VARCHAR) ELSE CAST({ts} AS VARCHAR) END, d) "
+            f"WHEN typeof(d) = 'TIME' THEN {_TIME_COLUMN} "
+            f"ELSE cast_to_type({ts}, d) END")
+
 
 PRELUDE += [
-    # day-or-larger units: DATE stays DATE, DATETIME stays DATETIME, text stays text
-    "CREATE OR REPLACE TEMP MACRO _my_dadd_d(d, i) AS CASE WHEN typeof(d) = 'VARCHAR' "
-    "THEN cast_to_type(CASE WHEN length(CAST(d AS VARCHAR)) <= 10 "
-    f"THEN CAST(TRY_CAST({_AS_TS} AS DATE) AS VARCHAR) ELSE CAST({_AS_TS} AS VARCHAR) END, d) "
-    f"ELSE cast_to_type({_AS_TS}, d) END",
+    "CREATE OR REPLACE TEMP MACRO _my_dt_range(v) AS CASE WHEN v >= TIMESTAMP '0001-01-01' "
+    "AND v < TIMESTAMP '10000-01-01' THEN v END",
+    f"CREATE OR REPLACE TEMP MACRO _my_dadd_d(d, i) AS {_dadd_d_body(_AS_TS)}",
+    f"CREATE OR REPLACE TEMP MACRO _my_dadd_m(d, i) AS {_dadd_d_body(_AS_TS_M)}",
     # time units always give a DATETIME
-    f"CREATE OR REPLACE TEMP MACRO _my_dadd_t(d, i) AS {_AS_TS}",
+    f"CREATE OR REPLACE TEMP MACRO _my_dadd_t(d, i) AS CASE WHEN typeof(d) = 'TIME' "
+    f"THEN {_TIME_COLUMN} ELSE {_AS_TS} END",
+    # the number of units of a non-literal INTERVAL value: numbers round, text truncates
+    "CREATE OR REPLACE TEMP MACRO _my_ivn(e) AS CASE WHEN typeof(e) = 'VARCHAR' "
+    "THEN CAST(_my_ivint(CAST(e AS VARCHAR)) AS DOUBLE) "
+    "WHEN typeof(e) = 'BOOLEAN' THEN CAST(CAST(e AS INTEGER) AS DOUBLE) "
+    "ELSE round(_my_tonum(CAST(e AS VARCHAR))) END",
 ]
 
 
@@ -1521,6 +1669,11 @@ def _rule_interval_ops(toks: list[tr.Tok]) -> list[tr.Tok]:
             op = tr.prev_sig(toks, i)
             if op >= 0 and (toks[op].is_punct("+") or toks[op].is_punct("-")):
                 start = tr.primary_start(toks, op)
+                before = tr.prev_sig(toks, start) if start >= 0 else -1
+                if (before >= 0 and toks[start].kind == tr.STR and toks[before].is_word("TIME")
+                        and not (tr.prev_sig(toks, before) >= 0
+                                 and toks[tr.prev_sig(toks, before)].is_punct("."))):
+                    start = before                      # the typed literal TIME '10:00:00'
                 if start >= 0:
                     sign = -1 if toks[op].is_punct("-") else 1
                     repl = date_add_sql(tr.Arg(toks[start:op]), expr, unit, sign)
@@ -1555,5 +1708,339 @@ def _rule_bare_interval(toks: list[tr.Tok]) -> list[tr.Tok]:
     return out
 
 
+# --------------------------------------------------------------------------- #
+#  A date compared with a number or with text that is not ISO
+# --------------------------------------------------------------------------- #
+# `d = 20240131`, `d > '2024/01/15'`, `d BETWEEN 20240101 AND 20240131`, `d = text_col`:
+# MySQL converts the other side to a date; DuckDB fails (no INTEGER -> DATE cast, only ISO
+# text). Column types are only known when the query runs, so each comparison becomes a
+# CASE on typeof(): DuckDB folds typeof() of a column while planning, so only the branch
+# for the real types is kept (a join on a.id = b.id stays a hash join).
+_TEMPORAL = ("'DATE', 'TIMESTAMP', 'TIMESTAMP_NS', 'TIMESTAMP_MS', 'TIMESTAMP_S', "
+             "'TIMESTAMP WITH TIME ZONE'")
+_CMP = {"=", "<>", "!=", "<", ">", "<=", ">="}
+_FLIP = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "=": "=", "<>": "<>", "!=": "!="}
+_ARITH_OPS = {"+", "-", "*", "/", "%", "||", "&&", ".", "::", "^", "&", "|", "<<", ">>"}
+_ARITH_WORDS = {"DIV", "MOD", "BINARY", "INTERVAL", "COLLATE", "ESCAPE", "NOT"}
+_NOT_COLUMN = {"END", "NULL", "TRUE", "FALSE", "ALL", "ANY", "SOME", "SELECT", "THEN", "ELSE",
+               "WHEN", "AND", "OR", "NOT", "ON", "WHERE", "HAVING", "IN", "CASE", "BETWEEN",
+               "LIKE", "IS", "EXISTS", "DISTINCT", "AS", "BY", "FROM", "JOIN", "USING",
+               "INTERVAL", "DATE", "TIME", "TIMESTAMP", "ROW", "VALUES", "SET"}
+_ASSIGNING = {"UPDATE", "INSERT", "REPLACE", "SET", "CREATE", "ALTER", "CALL", "DO"}
+_ISO_TEXT = re.compile(r"\d{4}-\d\d-\d\d( \d\d:\d\d:\d\d(\.\d{1,6})?)?")
+_AS_NUMBER = ("(CASE WHEN typeof({x}) = 'DATE' THEN CAST(system.main.strftime(CAST({x} AS DATE), "
+              "'%Y%m%d') "
+              "AS BIGINT) ELSE CAST(system.main.strftime(CAST({x} AS TIMESTAMP), "
+              "'%Y%m%d%H%M%S') AS BIGINT) END)")
+
+
+def _number_datetime(n: int) -> int | None:
+    """MySQL's number_to_datetime(): 20240131 -> 20240131000000, 240131 -> 20240131000000,
+    20240131123000 as is (YYYYMMDDhhmmss); None when MySQL cannot read it as one (it then
+    compares the date as a number). Days a month lacks (Feb 30) still count as a date."""
+    if n >= 10000101000000:
+        packed = n if n <= 99991231235959 else None
+    elif n < 101 or 691231 < n < 700101 or 991231 < n < 10000101 or 99991231 < n < 101000000 \
+            or 691231235959 < n < 700101000000 or 991231235959 < n < 10000101000000:
+        packed = None
+    elif n <= 691231:
+        packed = (n + 20000000) * 1000000
+    elif n <= 991231:
+        packed = (n + 19000000) * 1000000
+    elif n <= 99991231:
+        packed = n * 1000000
+    elif n <= 691231235959:
+        packed = n + 20000000000000
+    else:
+        packed = n + 19000000000000
+    if packed is None:
+        return None
+    s = f"{packed:014d}"
+    month, day, h, m, sec = (int(s[k:k + 2]) for k in (4, 6, 8, 10, 12))
+    return packed if month <= 12 and day <= 31 and h <= 23 and m <= 59 and sec <= 59 else None
+
+
+def _ts_literal(value: dt.datetime) -> str:
+    return f"CAST('{value.isoformat(sep=' ')}' AS TIMESTAMP)"
+
+
+def _literal_at(toks, i: int):
+    """(end index, kind, value) of a number / text literal starting at toks[i], else None."""
+    j, sign = i, ""
+    if j < len(toks) and toks[j].is_punct("+", "-"):
+        sign = "-" if toks[j].text == "-" else ""
+        j = tr.next_sig(toks, j)
+    if j >= len(toks):
+        return None
+    t = toks[j]
+    if t.kind == tr.NUM and re.fullmatch(r"\d+(\.\d*)?|\.\d+", t.text):
+        return j, "num", sign + t.text
+    if t.kind == tr.STR and not sign and t.value is not None:
+        return j, "str", t.value
+    return None
+
+
+def _special(kind: str, value: str) -> bool:
+    """Would DuckDB fail on (or misread) this literal next to a date?"""
+    return kind == "num" or not _ISO_TEXT.fullmatch(value)
+
+
+def _temporal_side(kind: str, value: str):
+    """('ts', SQL) for a literal MySQL reads as a datetime, ('num', N) for a number it
+    compares as a number, None when it is not convertible."""
+    if kind == "num":
+        whole = int(float(value)) if "." in value else int(value)
+        packed = _number_datetime(whole) if whole > 0 else None
+        if packed is None:
+            return "num", value
+        s = f"{packed:014d}"
+        try:
+            when = dt.datetime(*(int(p) for p in (s[:4], s[4:6], s[6:8], s[8:10], s[10:12],
+                                                   s[12:])))
+        except ValueError:
+            return "packed", str(packed)       # 2024-02-30: compared part by part
+        return "ts", _ts_literal(when)
+    d = parse_temporal(value)
+    when = d.to_datetime() if d is not None else None
+    return ("ts", _ts_literal(when)) if when is not None else None
+
+
+def _time_side(kind: str, value: str) -> str | None:
+    """A number such as 123045 compared with a TIME column -> TIME '12:30:45'."""
+    if kind != "num" or not value.isdigit():
+        return None
+    n = int(value)
+    h, m, s = n // 10000, n // 100 % 100, n % 100
+    return f"CAST('{h:02d}:{m:02d}:{s:02d}' AS TIME)" if h < 24 and m < 60 and s < 60 else None
+
+
+def _one_compare(x: str, op: str, kind: str, value: str, x_left: bool) -> tuple[str, str] | None:
+    """(temporal branch, TIME branch or '') of `x op literal` (or `literal op x`)."""
+    side = _temporal_side(kind, value)
+    if side is None:
+        return None
+    if side[0] == "ts":
+        left, right = f"CAST({x} AS TIMESTAMP)", side[1]
+    elif side[0] == "packed":
+        left = f"CAST(system.main.strftime(CAST({x} AS TIMESTAMP), '%Y%m%d%H%M%S') AS BIGINT)"
+        right = side[1]
+    else:
+        left, right = _AS_NUMBER.format(x=x), side[1]
+    branch = f"{left} {op} {right}" if x_left else f"{right} {op} {left}"
+    t = _time_side(kind, value)
+    time_branch = (f"{x} {op} {t}" if x_left else f"{t} {op} {x}") if t else ""
+    return branch, time_branch
+
+
+def _column_start(toks, end: int) -> int:
+    """Start of a plain column reference (a, t.a, `a`) ending at toks[end], else -1."""
+    t = toks[end]
+    if t.kind not in (tr.WORD, tr.BQ, tr.DQ) or (t.kind == tr.WORD and t.upper in _NOT_COLUMN):
+        return -1
+    start = end
+    while True:
+        p = tr.prev_sig(toks, start)
+        if p >= 0 and toks[p].is_punct("."):
+            q = tr.prev_sig(toks, p)
+            if q >= 0 and toks[q].kind in (tr.WORD, tr.BQ, tr.DQ):
+                start = q
+                continue
+            return -1
+        return start
+
+
+def _column_end(toks, start: int) -> int:
+    t = toks[start]
+    if t.kind not in (tr.WORD, tr.BQ, tr.DQ) or (t.kind == tr.WORD and t.upper in _NOT_COLUMN):
+        return -1
+    end = start
+    while True:
+        n = tr.next_sig(toks, end)
+        if n < len(toks) and toks[n].is_punct("."):
+            m = tr.next_sig(toks, n)
+            if m < len(toks) and toks[m].kind in (tr.WORD, tr.BQ, tr.DQ):
+                end = m
+                continue
+            return -1
+        if n < len(toks) and toks[n].is_punct("("):
+            return -1
+        return end
+
+
+def _free_before(toks, i: int) -> bool:
+    p = tr.prev_sig(toks, i)
+    return p < 0 or not ((toks[p].kind == tr.PUNCT and (toks[p].text in _ARITH_OPS
+                                                         or toks[p].text in _CMP))
+                         or (toks[p].kind == tr.WORD and toks[p].upper in _ARITH_WORDS
+                             and not toks[p].is_word("NOT")))
+
+
+def _free_after(toks, i: int) -> bool:
+    n = tr.next_sig(toks, i)
+    return n >= len(toks) or not ((toks[n].kind == tr.PUNCT and (toks[n].text in _ARITH_OPS
+                                                                  or toks[n].text in _CMP))
+                                  or (toks[n].kind == tr.WORD and toks[n].upper in _ARITH_WORDS
+                                      and not toks[n].is_word("NOT")))
+
+
+def _case(x: str, temporal: str, time_branch: str, original: str) -> str:
+    time_part = f"WHEN typeof({x}) = 'TIME' THEN {time_branch} " if time_branch else ""
+    return (f"(CASE WHEN typeof({x}) IN ({_TEMPORAL}) THEN {temporal} {time_part}"
+            f"ELSE {original} END)")
+
+
+def _as_datetime(v: str) -> str:
+    """Text read as MySQL reads it next to a date: unreadable text is the zero date."""
+    return (f"COALESCE(_my_timestamp(CAST({v} AS VARCHAR)), CASE WHEN {v} IS NULL THEN NULL "
+            f"ELSE CAST('-infinity' AS TIMESTAMP) END)")
+
+
+def _is_null_safe_eq(t: tr.Tok) -> bool:
+    """MySQL's <=> (rules.py turns it into one IS NOT DISTINCT FROM token)."""
+    return t.kind == tr.WORD and " ".join(t.text.split()).upper() == "IS NOT DISTINCT FROM"
+
+
+def _match_compare(toks, i: int):
+    """A comparison around the operator toks[i]: (start, end, replacement) or None."""
+    op = " ".join(toks[i].text.split())
+    le, ri = tr.prev_sig(toks, i), tr.next_sig(toks, i)
+    if le < 0 or ri >= len(toks):
+        return None
+    xs = _column_start(toks, le)
+    if xs >= 0 and _free_before(toks, xs):                      # column op ...
+        x = tr.text_of(toks[xs:le + 1])
+        lit = _literal_at(toks, ri)
+        if lit is not None and _free_after(toks, lit[0]) and _special(lit[1], lit[2]):
+            parts = _one_compare(x, op, lit[1], lit[2], True)
+            if parts is None:
+                return None
+            original = tr.text_of(toks[xs:lit[0] + 1])
+            return xs, lit[0], _case(x, parts[0], parts[1], original)
+        ye = _column_end(toks, ri)
+        if ye >= 0 and _free_after(toks, ye):                   # column op column
+            y = tr.text_of(toks[ri:ye + 1])
+            original = f"{x} {op} {y}"
+            text = (f"(CASE WHEN typeof({x}) IN ({_TEMPORAL}) AND typeof({y}) = 'VARCHAR' "
+                    f"THEN {x} {op} cast_to_type({_as_datetime(y)}, {x}) "
+                    f"WHEN typeof({y}) IN ({_TEMPORAL}) AND typeof({x}) = 'VARCHAR' "
+                    f"THEN cast_to_type({_as_datetime(x)}, {y}) {op} {y} ELSE {original} END)")
+            return xs, ye, text
+        return None
+    # literal op column
+    start = le
+    p = tr.prev_sig(toks, le)
+    if p >= 0 and toks[p].is_punct("+", "-"):
+        q = tr.prev_sig(toks, p)                       # a sign, not `x + 5 = d`
+        if not (q < 0 or toks[q].is_punct("(", ",") or toks[q].is_word(
+                "SELECT", "WHERE", "AND", "OR", "ON", "WHEN", "THEN", "ELSE", "NOT", "HAVING")):
+            return None
+        start = p
+    lit = _literal_at(toks, start)
+    if lit is None or lit[0] != le or not _free_before(toks, start):
+        return None
+    ye = _column_end(toks, ri)
+    if ye < 0 or not _free_after(toks, ye) or not _special(lit[1], lit[2]):
+        return None
+    y = tr.text_of(toks[ri:ye + 1])
+    parts = _one_compare(y, op, lit[1], lit[2], False)
+    if parts is None:
+        return None
+    return start, ye, _case(y, parts[0], parts[1], tr.text_of(toks[start:ye + 1]))
+
+
+def _match_between(toks, i: int):
+    """`x [NOT] BETWEEN lo AND hi` with a number / non-ISO text bound."""
+    k = tr.prev_sig(toks, i)
+    negate = k >= 0 and toks[k].is_word("NOT")
+    le = tr.prev_sig(toks, k) if negate else k
+    if le < 0:
+        return None
+    xs = _column_start(toks, le)
+    if xs < 0 or not _free_before(toks, xs):
+        return None
+    lo = _literal_at(toks, tr.next_sig(toks, i))
+    if lo is None:
+        return None
+    a = tr.next_sig(toks, lo[0])
+    if not (a < len(toks) and toks[a].is_word("AND")):
+        return None
+    hi = _literal_at(toks, tr.next_sig(toks, a))
+    if hi is None or not _free_after(toks, hi[0]):
+        return None
+    if not (_special(lo[1], lo[2]) or _special(hi[1], hi[2])):
+        return None
+    x = tr.text_of(toks[xs:le + 1])
+    sides = [_one_compare(x, op, b[1], b[2], True) for op, b in ((">=", lo), ("<=", hi))]
+    if any(s is None for s in sides):
+        return None
+    cond = f"({sides[0][0]} AND {sides[1][0]})"
+    return xs, hi[0], _case(x, f"NOT {cond}" if negate else cond, "",
+                            tr.text_of(toks[xs:hi[0] + 1]))
+
+
+def _match_in(toks, i: int):
+    """`x [NOT] IN (literals)` with a number / non-ISO text that all read as datetimes."""
+    k = tr.prev_sig(toks, i)
+    negate = k >= 0 and toks[k].is_word("NOT")
+    le = tr.prev_sig(toks, k) if negate else k
+    o = tr.next_sig(toks, i)
+    if le < 0 or o >= len(toks) or not toks[o].is_punct("("):
+        return None
+    xs = _column_start(toks, le)
+    close = tr.match_paren(toks, o)
+    if xs < 0 or close < 0 or not _free_before(toks, xs):
+        return None
+    values = []
+    for item in tr.split_args(toks, o + 1, close):
+        sig = [t for t in item if t.kind not in (tr.WS, tr.COMMENT)]
+        lit = _literal_at(sig, 0) if sig else None
+        if lit is None or lit[0] != len(sig) - 1:
+            return None
+        side = _temporal_side(lit[1], lit[2])
+        if side is None or side[0] != "ts":
+            return None
+        values.append((lit, side[1]))
+    if not any(_special(v[0][1], v[0][2]) for v in values):
+        return None
+    x = tr.text_of(toks[xs:le + 1])
+    cond = (f"CAST({x} AS TIMESTAMP) {'NOT ' if negate else ''}IN "
+            f"({', '.join(v[1] for v in values)})")
+    return xs, close, _case(x, cond, "", tr.text_of(toks[xs:close + 1]))
+
+
+def temporal_compare(toks: list[tr.Tok]) -> list[tr.Tok]:
+    if any(t.kind == tr.WORD and t.upper in _ASSIGNING for t in toks):
+        return toks                       # SET a = 1 is an assignment
+    if not any(t.kind == tr.PUNCT and t.text in _CMP or t.is_word("BETWEEN", "IN")
+               or _is_null_safe_eq(t) for t in toks):
+        return toks
+    spans: list[tuple[int, int, str]] = []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        found = None
+        if t.kind == tr.PUNCT and t.text in _CMP or _is_null_safe_eq(t):
+            found = _match_compare(toks, i)
+        elif t.is_word("BETWEEN"):
+            found = _match_between(toks, i)
+        elif t.is_word("IN"):
+            found = _match_in(toks, i)
+        if found and (not spans or found[0] > spans[-1][1]):
+            spans.append(found)
+            i = found[1] + 1
+        else:
+            i += 1
+    if not spans:
+        return toks
+    out: list[tr.Tok] = []
+    pos = 0
+    for start, end, text in spans:
+        out.extend(toks[pos:start])
+        out.extend(tr.tokenize_plain(text))
+        pos = end + 1
+    out.extend(toks[pos:])
+    return out
+
+
 PRE_RULES: list = []
-POST_RULES = [_rule_interval_ops, _rule_bare_interval, _rule_bare_now]
+POST_RULES = [_rule_interval_ops, _rule_bare_interval, _rule_bare_now, temporal_compare]

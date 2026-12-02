@@ -98,7 +98,12 @@ def _references(sig: list[tr.Tok], a: int, b: int, name: str) -> bool:
     return False
 
 
-_DATE_CALLS = frozenset("CURDATE CURRENT_DATE DATE NOW SYSDATE LAST_DAY STR_TO_DATE".split())
+_DATE_CALLS = frozenset(
+    "CURDATE CURRENT_DATE DATE NOW SYSDATE LAST_DAY STR_TO_DATE DATE_ADD DATE_SUB ADDDATE "
+    "SUBDATE TIMESTAMP TIMESTAMPADD CURRENT_TIMESTAMP LOCALTIME LOCALTIMESTAMP UTC_DATE "
+    "UTC_TIMESTAMP FROM_DAYS MAKEDATE FROM_UNIXTIME CONVERT_TZ".split())
+# the same values written without parentheses
+_DATE_WORDS = frozenset("CURRENT_DATE CURRENT_TIMESTAMP LOCALTIME LOCALTIMESTAMP".split())
 _KEEPS_TYPE = frozenset(("MIN", "MAX"))
 
 
@@ -116,12 +121,18 @@ def _date_operand(sig, i: int, step: int, date_columns: set) -> bool:
                     break
                 j -= 1
             return j > 0 and _date_call(sig, j - 1, date_columns)
-        return _name(sig[j]) in date_columns
+        return _name(sig[j]) in date_columns or _bare_date_word(sig, j)
     while j + 2 < len(sig) and sig[j + 1].is_punct("."):
         j += 2
     if j + 1 < len(sig) and sig[j + 1].is_punct("("):
         return _date_call(sig, j, date_columns)
-    return _name(sig[j]) in date_columns
+    return _name(sig[j]) in date_columns or _bare_date_word(sig, j)
+
+
+def _bare_date_word(sig, j: int) -> bool:
+    """CURRENT_DATE / CURRENT_TIMESTAMP ... written without parentheses."""
+    return (sig[j].kind == tr.WORD and sig[j].upper in _DATE_WORDS
+            and not (j > 0 and sig[j - 1].is_punct(".")))
 
 
 def _date_call(sig, name_at: int, date_columns: set) -> bool:
@@ -155,7 +166,9 @@ def check_date_arithmetic(con, sig) -> str | None:
         left, right = _date_operand(sig, i, -1, dated), _date_operand(sig, i, 1, dated)
         number_right = sig[i + 1].kind == tr.NUM and (
             i + 2 >= len(sig) or not sig[i + 2].is_punct("*", "/"))
-        if (left and (right or number_right)):
+        number_left = sig[i - 1].kind == tr.NUM and (
+            i < 2 or not sig[i - 2].is_punct("*", "/", "-", "+"))
+        if (left and (right or number_right)) or (right and number_left):
             return ("Not what you expect in MySQL 8: '+' / '-' on a date turns it into a number "
                     "such as 20240131. Use DATEDIFF(end, start), TIMESTAMPDIFF(unit, start, end) "
                     "or date + INTERVAL n DAY.")
