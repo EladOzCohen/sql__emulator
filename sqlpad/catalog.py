@@ -226,11 +226,43 @@ def _signature(path: Path) -> list[int]:
 
 
 def _load_csv(con, db: str, table: str, path: Path) -> None:
+    target = f"{qi(db)}.main.{qi(table)}"
     con.execute(
-        f"CREATE OR REPLACE TABLE {qi(db)}.main.{qi(table)} AS "
+        f"CREATE OR REPLACE TABLE {target} AS "
         "SELECT * FROM read_csv_auto(?, header=true, sample_size=-1)",
         [str(path)],
     )
+    _decimals_as_decimal(con, db, table, target, path)
+
+
+def _decimals_as_decimal(con, db: str, table: str, target: str, path: Path) -> None:
+    """Columns of decimal numbers (320.00) become DECIMAL sized from the CSV text, as a
+    MySQL table would hold money; DuckDB's sniffer makes them DOUBLE (prints 20.0,
+    rounds 2.5 to even). Same sizing as the real-server loader: the CSV's own decimal
+    places, at least 10 integer digits. Exponents / inf / nan keep the column DOUBLE."""
+    doubles = [c for c, t in con.execute(
+        "SELECT column_name, data_type FROM duckdb_columns() "
+        "WHERE database_name = ? AND schema_name = 'main' AND table_name = ?",
+        [db, table]).fetchall() if t in ("DOUBLE", "FLOAT")]
+    for col in doubles:
+        c = qi(col)
+        try:
+            scale, digits, odd = con.execute(
+                f"SELECT max(length(split_part(trim({c}), '.', 2))), "
+                f"max(length(ltrim(split_part(trim({c}), '.', 1), '+-0'))), "
+                f"bool_or(regexp_matches(lower(trim({c})), '[eiaxn]')) "
+                "FROM read_csv_auto(?, header=true, all_varchar=true) "
+                f"WHERE trim({c}) <> ''", [str(path)]).fetchone()
+        except Exception:  # noqa: BLE001 - column names differ in the text read: keep DOUBLE
+            continue
+        if odd or scale is None:
+            continue
+        scale = min(int(scale), 10)
+        precision = max(int(digits or 0), 10) + scale
+        if precision > 38:
+            continue
+        con.execute(f"ALTER TABLE {target} ALTER {c} TYPE DECIMAL({precision}, {scale}) "
+                    f"USING CAST({c} AS DECIMAL({precision}, {scale}))")
 
 
 def sync(con, report: SyncReport | None = None) -> SyncReport:
