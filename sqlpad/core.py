@@ -107,7 +107,10 @@ def run_statement(
             return Result(statement, None, [], 0.0, error=problem)
     start = time.perf_counter()
     try:
-        cur = con.execute(sql)
+        if dialect is not None and dialect.execute is not None:
+            cur = dialect.execute(con, statement, sql)      # e.g. MySQL transactions
+        else:
+            cur = con.execute(sql)
         elapsed = (time.perf_counter() - start) * 1000.0
         if cur is not None and cur.description:     # None: nothing but comments
             columns = [d[0] for d in cur.description]

@@ -28,6 +28,9 @@ from dataclasses import dataclass, field
 from .. import translate as tr
 
 _CON = None          # the connection of the current session (set by register)
+# the INSERT just translated, if its table has AUTO_INCREMENT (read by session.py):
+# ((db, schema, table, column), ids it generates or None = one per row inserted, rows or None)
+LAST_INSERT = None
 
 _ON_UPDATE = "sqlpad:on_update"
 _ON_UPDATE_FSP = "sqlpad:on_update_fsp"
@@ -804,6 +807,14 @@ def _do_insert(c: _Cur) -> str:
                         r[at] = "DEFAULT"
                     else:
                         explicit_seen = True
+            global LAST_INSERT
+            key = (table.db, table.schema, table.name, auto[0].name)
+            if rows is not None:
+                generated = len(rows) if name not in lower else \
+                    sum(r[lower.index(name)] == "DEFAULT" for r in rows)
+                LAST_INSERT = (key, generated, len(rows))
+            else:
+                LAST_INSERT = (key, None if name not in lower else 0, None)
 
         guard_source = (rows, query)
         prefix += _key_guards(table, listed, guard_source, mode, dup_used)
@@ -1501,6 +1512,8 @@ def _statement(toks: list[tr.Tok]) -> list[tr.Tok]:
 
 def rule_ddl_dml(toks: list[tr.Tok]) -> list[tr.Tok]:
     """Rewrite data-definition / data-change statements; queries pass through."""
+    global LAST_INSERT
+    LAST_INSERT = None
     pieces: list[list[tr.Tok]] = [[]]
     for t in toks:
         if t.is_punct(";"):

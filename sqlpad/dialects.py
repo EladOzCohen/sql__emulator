@@ -33,6 +33,7 @@ class Dialect:
     explain_error: Callable[[str], str] | None = None    # add what the engine error means here
     prepare: Callable[[object, str], None] | None = None   # look at the schema before translating
     server: bool = False                                  # runs on a real MySQL server (server.py)
+    execute: Callable[[object, str, str], object] | None = None  # (con, statement, sql) -> cursor
 
     def apply(self, con) -> None:
         """Configure a fresh connection for this dialect (session-only)."""
@@ -81,6 +82,7 @@ _MYSQL = Dialect(
     translate=_mysql.build_translator(),
     lint=_mysql.lint.check,
     prepare=_mysql.semantics.prepare,
+    execute=_mysql.execute,
     explain_error=_mysql.lint.explain_error,
     register=_mysql.register,
     prelude=_mysql.prelude(),
