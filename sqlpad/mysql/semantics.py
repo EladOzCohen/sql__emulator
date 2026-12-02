@@ -584,6 +584,11 @@ def bigint_literals(toks: list[tr.Tok]) -> list[tr.Tok]:
     for i, t in enumerate(toks):
         if t.kind == tr.NUM and t.text.isdigit() and int(t.text) < 2 ** 63:
             p, n = tr.prev_sig(toks, i), tr.next_sig(toks, i)
+            if p >= 0 and toks[p].is_punct("+", "-"):         # a sign, not a sum: ROUND(x, -1)
+                q = tr.prev_sig(toks, p)
+                if q < 0 or toks[q].kind == tr.WORD and toks[q].upper not in ("END",) \
+                        or (toks[q].kind == tr.PUNCT and toks[q].text not in (")", "]")):
+                    p = -1
             if ((p >= 0 and toks[p].is_punct("+", "-", "*"))
                     or (n < len(toks) and toks[n].is_punct("+", "-", "*"))
                     or (recursive and _select_item_literal(toks, i, p, n))):
