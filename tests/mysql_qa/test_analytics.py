@@ -16,6 +16,13 @@ def joins(q):
     q.oracle("SELECT u.user_id, t.tx_id FROM users u JOIN transactions t USING (user_id) ORDER BY 1, 2")
     q.oracle("SELECT user_id, tx_id, amount FROM users JOIN transactions USING (user_id) ORDER BY tx_id")
     q.oracle("SELECT * FROM users JOIN transactions USING (user_id) ORDER BY tx_id")
+    # SELECT * with USING: the join column first, then the left table's, then the right's
+    q.oracle("SELECT * FROM transactions JOIN users USING (user_id) ORDER BY tx_id",
+             "SELECT user_id, tx_id, amount, status, created_at, category, name, country, signup_date, "
+             "referrer_id, plan FROM transactions JOIN users USING (user_id) ORDER BY tx_id")
+    q.oracle("SELECT * FROM users u RIGHT JOIN transactions t USING (user_id) ORDER BY tx_id",
+             "SELECT t.user_id, tx_id, amount, status, created_at, category, name, country, signup_date, "
+             "referrer_id, plan FROM transactions t LEFT JOIN users u ON u.user_id = t.user_id ORDER BY tx_id")
     q.oracle("SELECT * FROM users u LEFT JOIN transactions t ON u.user_id = t.user_id ORDER BY u.user_id, t.tx_id")
     q.oracle("SELECT t.tx_id, u.name FROM users u RIGHT JOIN transactions t ON u.user_id = t.user_id ORDER BY t.tx_id")
     q.oracle("SELECT t.tx_id, u.name FROM users u RIGHT OUTER JOIN transactions t USING (user_id) ORDER BY t.tx_id")
@@ -180,6 +187,20 @@ def windows(q):
     q.expect_error("SELECT tx_id, SUM(amount) OVER missing FROM transactions")
     q.expect_error("SELECT tx_id FROM transactions QUALIFY ROW_NUMBER() OVER (ORDER BY tx_id) = 1")
     q.expect_error("SELECT COUNT(DISTINCT user_id) OVER () FROM transactions")
+    # offsets are unsigned integer literals; NTH_VALUE counts from 1; no GROUP_CONCAT window
+    q.expect_error("SELECT tx_id, LAG(amount, -1) OVER (ORDER BY tx_id) FROM transactions")
+    q.expect_error("SELECT tx_id, LEAD(amount, 1.5) OVER (ORDER BY tx_id) FROM transactions")
+    q.expect_error("SELECT tx_id, LAG(amount, 1 + 1) OVER (ORDER BY tx_id) FROM transactions")
+    q.expect_error("SELECT tx_id, NTH_VALUE(amount, 0) OVER (ORDER BY tx_id) FROM transactions")
+    q.expect_error("SELECT tx_id, GROUP_CONCAT(status) OVER (ORDER BY tx_id) FROM transactions")
+    q.expect("SELECT tx_id, LAG(amount, 0) OVER (ORDER BY tx_id) FROM transactions ORDER BY tx_id LIMIT 3",
+             [(1, 100), (2, 50.5), (3, 50.5)])
+    q.expect("SELECT tx_id, LAG(amount, 2, -1) OVER (ORDER BY tx_id) FROM transactions ORDER BY tx_id LIMIT 3",
+             [(1, -1), (2, -1), (3, 100)])
+    q.expect("SELECT tx_id, NTH_VALUE(amount, 2) OVER (ORDER BY tx_id) FROM transactions ORDER BY tx_id LIMIT 3",
+             [(1, None), (2, 50.5), (3, 50.5)])
+    q.expect("SELECT user_id, GROUP_CONCAT(status ORDER BY tx_id), ROW_NUMBER() OVER (ORDER BY user_id) FROM transactions GROUP BY user_id ORDER BY user_id LIMIT 3",
+             [(None, "failed", 1), (1, "paid,PAID,failed", 2), (2, "Paid,paid", 3)])
 
 
 def setops(q):
@@ -242,6 +263,13 @@ def grouping(q):
     q.expect("SELECT YEAR(created_at) AS y, COUNT(*) FROM transactions GROUP BY y WITH ROLLUP", [(2024, 11), (2025, 1), (None, 12)])
     q.expect("SELECT category, MAX(amount) FROM transactions WHERE category IS NOT NULL GROUP BY 1 WITH ROLLUP",
              [("books", 300.25), ("food", 100), ("toys", 50.5), (None, 300.25)])
+    # ties on the user's ORDER BY keep MySQL's rollup order: the real NULL group, then the total
+    q.expect("SELECT category, SUM(amount) FROM transactions GROUP BY category WITH ROLLUP ORDER BY category",
+             [(None, 100), (None, 992.25), ("books", 600.25), ("food", 226.5), ("toys", 65.5)])
+    q.expect("SELECT category, COUNT(*) FROM transactions GROUP BY category WITH ROLLUP ORDER BY category LIMIT 2",
+             [(None, 1), (None, 12)])
+    q.expect("SELECT status, COUNT(*) FROM transactions GROUP BY status WITH ROLLUP ORDER BY status DESC",
+             [("refunded", 1), ("paid", 9), ("failed", 2), (None, 12)])
     q.oracle("SELECT user_id, amount, tx_id FROM transactions ORDER BY amount, tx_id")
     q.oracle("SELECT user_id, amount, tx_id FROM transactions ORDER BY amount DESC, tx_id")
     q.oracle("SELECT user_id, country FROM users ORDER BY country, user_id")
@@ -388,6 +416,16 @@ def kpis(q):
 
 
 def extras(q):
+    # a derived table / CTE / CREATE .. AS SELECT may not repeat a column name (MySQL 1060)
+    q.expect_error("SELECT * FROM (SELECT u.user_id, t.user_id FROM users u JOIN transactions t ON u.user_id = t.user_id) d")
+    q.expect_error("WITH x AS (SELECT 1 AS a, 2 AS A) SELECT * FROM x")
+    q.expect_error("SELECT * FROM (SELECT 1 AS a, 2 AS b) t (x, x)")
+    q.expect_error("SELECT COUNT(*) FROM (SELECT status, status FROM transactions) d")
+    q.expect("SELECT * FROM (SELECT 1 AS a, 2 AS a) t (x, y)", [(1, 2)])
+    q.expect("WITH x (p, q) AS (SELECT 1 AS a, 2 AS a) SELECT * FROM x", [(1, 2)])
+    q.expect("SELECT * FROM (SELECT u.user_id, t.user_id AS tx_user FROM users u JOIN transactions t ON u.user_id = t.user_id) d ORDER BY tx_user LIMIT 1",
+             [(1, 1)])
+    q.expect("SELECT COUNT(*) FROM users WHERE (user_id, user_id) IN (SELECT user_id, user_id FROM transactions)", [(6,)])
     # ROUND of an exact-decimal quotient / AVG: MySQL rounds half away from zero
     q.expect("SELECT ROUND(10 / 4), ROUND(5 / 8, 2), ROUND(100 * 1 / 32, 2), ROUND(1005 / 1000, 2)", [(3, 0.63, 3.13, 1.01)])
     q.expect("SELECT ROUND(AVG(user_id)) FROM users WHERE user_id IN (2, 3)", [(3,)])

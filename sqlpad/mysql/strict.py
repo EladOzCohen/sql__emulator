@@ -154,6 +154,177 @@ def _check_distinct_windows(sig, word, punct) -> None:
                         "Compute the distinct count in a CTE and join it.")
 
 
+def _arguments(punct, open_: int, close: int) -> list[tuple[int, int]]:
+    """[start, end) sig ranges of the top-level arguments of the call opened at `open_`."""
+    out, depth, start = [], 0, open_ + 1
+    for j in range(open_ + 1, close):
+        p = punct(j)
+        depth += (p == "(") - (p == ")")
+        if depth == 0 and p == ",":
+            out.append((start, j))
+            start = j + 1
+    if start < close:
+        out.append((start, close))
+    return out
+
+
+def _check_window_calls(sig, word, punct) -> None:
+    for i in range(len(sig) - 1):
+        w = word(i)
+        if w not in ("GROUP_CONCAT", "LAG", "LEAD", "NTH_VALUE") or punct(i + 1) != "(" \
+                or punct(i - 1) == ".":
+            continue
+        close = _closing(punct, len(sig), i + 1)
+        if close < 0:
+            continue
+        if w == "GROUP_CONCAT":
+            if word(close + 1) == "OVER":
+                _reject("GROUP_CONCAT() cannot be used as a window function (OVER). "
+                        "Aggregate it with GROUP BY in a subquery / CTE and join that.")
+            continue
+        args = _arguments(punct, i + 1, close)
+        if len(args) < 2:
+            continue
+        start, end = args[1]
+        lit = sig[start] if end == start + 1 and sig[start].kind == tr.NUM else None
+        whole = lit is not None and lit.text.isdigit()
+        if w == "NTH_VALUE":
+            if not (whole and int(lit.text) >= 1):
+                _reject("NTH_VALUE(x, N) needs N as a whole number literal of 1 or more, "
+                        "e.g. NTH_VALUE(x, 2).")
+        elif not whole:
+            _reject(f"the {w}() offset must be a whole number literal of 0 or more, "
+                    f"e.g. {w}(x, 1). For the other direction use "
+                    f"{'LEAD' if w == 'LAG' else 'LAG'}().")
+
+
+_NAME_KINDS = (tr.WORD, tr.BQ, tr.STR, tr.DQ)
+_NOT_A_NAME = frozenset(
+    "NULL TRUE FALSE END UNKNOWN NOT BINARY DISTINCT INTERVAL EXISTS ALL ANY SOME CASE "
+    "SELECT FROM AS AND OR IS IN LIKE BETWEEN DIV MOD XOR REGEXP RLIKE".split())
+
+
+def _name_of(t) -> str | None:
+    if t.kind == tr.WORD:          # `name` arrives here as WORD '"name"' with value 'name'
+        if t.value is not None:
+            return t.value
+        return None if t.upper in _NOT_A_NAME else t.text
+    if t.kind in (tr.BQ, tr.STR, tr.DQ):
+        return t.value if t.value is not None else t.text
+    return None
+
+
+def _item_name(sig, word, punct, s: int, e: int) -> str | None:
+    """Result column name of the SELECT item sig[s:e] when it is certain, else None."""
+    n = e - s
+    if n >= 3 and word(e - 2) == "AS":                          # expr AS name
+        return _name_of(sig[e - 1]) if sig[e - 1].kind in _NAME_KINDS else None
+    if n == 1 and sig[s].kind == tr.NUM:
+        return sig[s].text
+    if n in (1, 3) and sig[e - 1].kind in (tr.WORD, tr.BQ) and (n == 1 or punct(e - 2) == "."):
+        return _name_of(sig[e - 1])                             # col / t.col
+    if n < 2 or sig[e - 1].kind not in _NAME_KINDS:
+        return None
+    # implicit alias: `col name`, `t.col name`, `f(...) name`, `(...) name`, `1 name`
+    first, before = sig[s], sig[e - 2]
+    if sig[e - 1].kind in (tr.STR, tr.DQ) and before.kind in (tr.WORD, tr.STR, tr.DQ):
+        return None                     # DATE '2024-01-01', _utf8mb4 'x', 'a' 'b'
+    if n == 2:
+        ok = first.kind in (tr.BQ, tr.NUM, tr.STR) or first.kind == tr.WORD and _name_of(first)
+    elif n == 4:
+        ok = punct(s + 1) == "." and first.kind in (tr.WORD, tr.BQ) and before.kind in (tr.WORD, tr.BQ)
+    else:
+        ok = punct(e - 2) == ")"
+    return _name_of(sig[e - 1]) if ok else None
+
+
+def _select_names(sig, word, punct, sel: int, stop: int) -> list[str | None]:
+    """Names of the items of the SELECT at sig[sel] (up to its FROM / UNION / `stop`)."""
+    names, depth, start = [], 0, sel + 1
+    while start < stop and word(start) in ("DISTINCT", "ALL", "DISTINCTROW", "STRAIGHT_JOIN",
+                                           "SQL_NO_CACHE", "SQL_CALC_FOUND_ROWS", "HIGH_PRIORITY"):
+        start += 1
+    j = start
+    while j <= stop:
+        p = punct(j) if j < stop else ","
+        if j < stop and p == "(":
+            depth += 1
+        elif j < stop and p == ")":
+            depth -= 1
+        elif depth == 0 and (p == "," or j == stop or word(j) in (
+                "FROM", "UNION", "INTERSECT", "EXCEPT", "INTO", "WHERE", "GROUP", "HAVING",
+                "ORDER", "LIMIT", "WINDOW")):
+            names.append(_item_name(sig, word, punct, start, j) if j > start else None)
+            if p != "," or j == stop:
+                break
+            start = j + 1
+        j += 1
+    return names
+
+
+def _check_duplicate_columns(sig, word, punct) -> None:
+    """A derived table / CTE / view whose columns repeat a name: MySQL error 1060."""
+    def duplicate(names):
+        seen = set()
+        for name in names:
+            if name is None:
+                continue
+            key = name.casefold()
+            if key in seen:
+                return name
+            seen.add(key)
+        return None
+
+    def opens_select(close_at: int) -> bool:
+        """The ')' at sig[close_at] closes a `(SELECT ...` group."""
+        depth = 0
+        for j in range(close_at, -1, -1):
+            depth += (punct(j) == ")") - (punct(j) == "(")
+            if depth == 0:
+                return word(j + 1) == "SELECT"
+        return False
+
+    if word(0) == "CREATE":      # CREATE TABLE t [AS] SELECT ... / CREATE VIEW v AS SELECT ...
+        sel = next((j for j in range(len(sig)) if word(j) == "SELECT"), -1)
+        if sel > 0 and not any(punct(j) == "(" for j in range(sel)):
+            dup = duplicate(_select_names(sig, word, punct, sel, len(sig) - (punct(len(sig) - 1) == ";")))
+            if dup is not None:
+                _reject(f"duplicate column name '{dup}'. Give each column its own alias (AS ...).")
+
+    for i in range(1, len(sig) - 1):
+        if punct(i) != "(":
+            continue
+        close = _closing(punct, len(sig), i)
+        if close < 0:
+            continue
+        if word(i + 1) != "SELECT":
+            # a column list: `(SELECT ...) [AS] t (a, b)` or `WITH name (a, b) AS (SELECT`
+            named = i >= 2 and sig[i - 1].kind in (tr.WORD, tr.BQ)
+            derived_list = named and (
+                punct(i - 2) == ")" and opens_select(i - 2)
+                or word(i - 2) == "AS" and punct(i - 3) == ")" and opens_select(i - 3))
+            cte_list = named and (word(i - 2) in ("WITH", "RECURSIVE") or punct(i - 2) == ",") \
+                and word(close + 1) == "AS" and punct(close + 2) == "(" and word(close + 3) == "SELECT"
+            if derived_list or cte_list:
+                parts = _arguments(punct, i, close)
+                if all(b == a + 1 for a, b in parts):
+                    dup = duplicate(_name_of(sig[a]) for a, _ in parts)
+                    if dup is not None:
+                        _reject(f"duplicate column name '{dup}' in a column list.")
+            continue
+        derived = word(i - 1) in ("FROM", "JOIN", "LATERAL") or punct(i - 1) == ","
+        if derived:
+            k = close + 1 + (word(close + 1) == "AS")
+            if not (k < len(sig) and sig[k].kind in (tr.WORD, tr.BQ)) or punct(k + 1) == "(":
+                continue                      # no alias (rejected elsewhere) or a column list
+        elif not (word(i - 1) == "AS" and punct(i - 2) != ")"):
+            continue                          # only derived tables, CTEs, views, CREATE .. AS
+        dup = duplicate(_select_names(sig, word, punct, i + 1, close))
+        if dup is not None:
+            _reject(f"duplicate column name '{dup}' in a derived table / CTE. "
+                    "Give each column its own alias (AS ...).")
+
+
 def check(toks: list[tr.Tok]) -> list[tr.Tok]:
     sig = [t for t in toks if t.kind not in (tr.WS, tr.COMMENT)]
     if not sig:
@@ -170,6 +341,8 @@ def check(toks: list[tr.Tok]) -> list[tr.Tok]:
 
     _check_derived_tables(sig, word, punct)
     _check_distinct_windows(sig, word, punct)
+    _check_window_calls(sig, word, punct)
+    _check_duplicate_columns(sig, word, punct)
 
     is_query = word(0) in ("SELECT", "WITH") or punct(0) == "("
 

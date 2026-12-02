@@ -503,16 +503,38 @@ def rule_rollup(toks: list[Tok]) -> list[Tok]:
                 if t.kind == tr.WORD and t.upper in _ROLLUP_END:
                     break
             p += 1
-        keys = []
-        for e in resolved:
-            keys.append(f"GROUPING({e}), {e} NULLS FIRST")
-        in_set_operation = p < len(toks) and toks[p].is_word("UNION", "INTERSECT", "EXCEPT")
-        order = ([] if has_order or in_set_operation
-                 else _plain(" ORDER BY " + ", ".join(keys) + " "))
+        # MySQL emits each group's rows, then its super-aggregate row, the grand total last;
+        # its sort is stable, so rows that tie on the user's ORDER BY keys keep that order
+        keys = ", ".join(f"GROUPING({e}), {e} NULLS FIRST" for e in resolved)
         group = _plain("GROUP BY ROLLUP(" + ", ".join(resolved) + ")")
-        pos = p if not has_order else r + 1
-        toks = toks[:g] + group + toks[r + 1:pos] + order + toks[pos:]
+        if has_order:
+            q = _order_by_end(toks, p)
+            toks = toks[:g] + group + toks[r + 1:q] + _plain(", " + keys + " ") + toks[q:]
+            continue
+        in_set_operation = p < len(toks) and toks[p].is_word("UNION", "INTERSECT", "EXCEPT")
+        order = [] if in_set_operation else _plain(" ORDER BY " + keys + " ")
+        toks = toks[:g] + group + toks[r + 1:p] + order + toks[p:]
     return toks
+
+
+def _order_by_end(toks: list[Tok], order_at: int) -> int:
+    """Index just past the last key of the ORDER BY clause that starts at toks[order_at]."""
+    depth, q = 0, order_at + 1
+    while q < len(toks):
+        t = toks[q]
+        if t.kind == tr.PUNCT and t.text in _OPEN:
+            depth += 1
+        elif t.kind == tr.PUNCT and t.text in _CLOSE:
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and (t.kind == tr.PUNCT and t.text == ";"
+                             or t.kind == tr.WORD and t.upper in _ROLLUP_END):
+            break
+        q += 1
+    while q > order_at and toks[q - 1].kind in (tr.WS, tr.COMMENT):
+        q -= 1
+    return q
 
 
 # --------------------------------------------------------------------------- #

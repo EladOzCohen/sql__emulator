@@ -20,7 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # suite -> number of failures that are understood and documented (see CLAUDE.md)
 KNOWN = {
     # CSV typing (all-NULL / true-false columns, DOUBLE text), huge ROUND, date > 20240115
-    "test_adversarial.py": 6,
+    "test_adversarial.py": 5,
     "test_analytics.py": 1,     # GROUP BY <primary key> selecting other columns
     "test_syntax.py": 39,       # user variables, most ALTER TABLE forms, a few accepted-invalid
 }
