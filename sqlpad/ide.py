@@ -23,11 +23,12 @@ try:
     from PyQt5.QtCore import QSettings, QSize, Qt, QTimer, QUrl, pyqtSignal
     from PyQt5.QtGui import (
         QColor, QDesktopServices, QFont, QFontMetrics, QFontMetricsF,
-        QKeySequence, QPainter, QSyntaxHighlighter, QTextCharFormat, QTextCursor,
+        QKeySequence, QPainter, QSyntaxHighlighter, QTextCharFormat, QTextCursor, QTextDocument,
     )
     from PyQt5.QtWidgets import (
-        QAbstractItemView, QAction, QApplication, QComboBox, QDialog, QFileDialog,
-        QHeaderView, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QSizePolicy,
+        QAbstractItemView, QAction, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
+        QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+        QPlainTextEdit, QPushButton, QSizePolicy, QTextEdit,
         QShortcut, QSplitter, QTableWidget, QTableWidgetItem, QToolBar,
         QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
     )
@@ -448,6 +449,152 @@ class ResultsTable(QTableWidget):
 # --------------------------------------------------------------------------- #
 #  One editor + its results: the window shows one, or two side by side (Split)
 # --------------------------------------------------------------------------- #
+class _FindField(QLineEdit):
+    """Enter = next match, Shift+Enter = previous, Esc = close the find bar."""
+    step = pyqtSignal(bool)        # True = backwards
+    closed = pyqtSignal()
+
+    def keyPressEvent(self, event):  # noqa: N802 (Qt signature)
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.step.emit(bool(event.modifiers() & Qt.ShiftModifier))
+            return
+        if event.key() == Qt.Key_Escape:
+            self.closed.emit()
+            return
+        super().keyPressEvent(event)
+
+
+class FindBar(QWidget):
+    """Ctrl+F: find text in the editor. Every match is marked, the current one brighter."""
+    _MAX_MARKS = 5000
+
+    def __init__(self, editor: "SqlEditor", parent=None):
+        super().__init__(parent)
+        self.editor = editor
+        self.setObjectName("findBar")
+        self.field = _FindField()
+        self.field.setPlaceholderText("Find  (Enter: next, Shift+Enter: previous, Esc: close)")
+        self.field.setClearButtonEnabled(True)
+        self.case = QCheckBox("Aa")
+        self.case.setToolTip("Match case")
+        self.count = QLabel("")
+        self.count.setMinimumWidth(90)
+        prev_b, next_b, close_b = QPushButton("↑"), QPushButton("↓"), QPushButton("✕")
+        prev_b.setToolTip("Previous match (Shift+Enter, Shift+F3)")
+        next_b.setToolTip("Next match (Enter, F3)")
+        close_b.setToolTip("Close (Esc)")
+        for b in (prev_b, next_b, close_b):
+            b.setFixedWidth(28)
+            b.setFocusPolicy(Qt.NoFocus)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 3, 6, 3)
+        lay.setSpacing(4)
+        lay.addWidget(self.field, 1)
+        lay.addWidget(self.case)
+        lay.addWidget(self.count)
+        lay.addWidget(prev_b)
+        lay.addWidget(next_b)
+        lay.addWidget(close_b)
+
+        self.field.textChanged.connect(lambda _t: self._search_from_here())
+        self.field.step.connect(self.find)
+        self.field.closed.connect(self.close_bar)
+        self.case.toggled.connect(lambda _on: self._search_from_here())
+        prev_b.clicked.connect(lambda: self.find(True))
+        next_b.clicked.connect(lambda: self.find(False))
+        close_b.clicked.connect(self.close_bar)
+        editor.textChanged.connect(self._refresh)
+        self.setVisible(False)
+
+    # ---- public ----------------------------------------------------------- #
+    def open_bar(self) -> None:
+        """Show the bar; a one-line selection in the editor becomes the search text."""
+        selected = self.editor.textCursor().selectedText()
+        if selected and " " not in selected:          # Qt's paragraph separator
+            self.field.blockSignals(True)
+            self.field.setText(selected)
+            self.field.blockSignals(False)
+        self.setVisible(True)
+        self.field.setFocus()
+        self.field.selectAll()
+        self._refresh()
+
+    def close_bar(self) -> None:
+        self.setVisible(False)
+        self.editor.setExtraSelections([])
+        self.editor.setFocus()
+
+    def find(self, backward: bool = False) -> bool:
+        """Move to the next (or previous) match, wrapping around. True if found."""
+        text = self.field.text()
+        if not text:
+            self._refresh()
+            return False
+        doc = self.editor.document()
+        flags = self._flags() | (QTextDocument.FindBackward if backward else QTextDocument.FindFlags())
+        found = doc.find(text, self.editor.textCursor(), flags)
+        if found.isNull():                                  # wrap around
+            start = QTextCursor(doc)
+            start.movePosition(QTextCursor.End if backward else QTextCursor.Start)
+            found = doc.find(text, start, flags)
+        if not found.isNull():
+            self.editor.setTextCursor(found)
+            self.editor.centerCursor()
+        self._refresh()
+        return not found.isNull()
+
+    # ---- internals -------------------------------------------------------- #
+    def _flags(self):
+        return QTextDocument.FindCaseSensitively if self.case.isChecked() else QTextDocument.FindFlags()
+
+    def _search_from_here(self) -> None:
+        """While typing: keep the match where it starts, grow it, or find the next one."""
+        cursor = self.editor.textCursor()
+        cursor.setPosition(cursor.selectionStart())
+        self.editor.setTextCursor(cursor)
+        if not self.find(False):
+            self.editor.setTextCursor(cursor)
+
+    def _matches(self) -> list:
+        text = self.field.text()
+        if not text:
+            return []
+        doc, flags = self.editor.document(), self._flags()
+        out, cursor = [], QTextCursor(doc)
+        while len(out) < self._MAX_MARKS:
+            cursor = doc.find(text, cursor, flags)
+            if cursor.isNull():
+                break
+            out.append(cursor)
+        return out
+
+    def _refresh(self) -> None:
+        if not self.isVisible():
+            return
+        matches = self._matches()
+        current = self.editor.textCursor()
+        marks, index = [], 0
+        for i, m in enumerate(matches):
+            is_current = (m.selectionStart() == current.selectionStart()
+                          and m.selectionEnd() == current.selectionEnd())
+            if is_current:
+                index = i + 1
+            sel = QTextEdit.ExtraSelection()
+            sel.cursor = m
+            sel.format.setBackground(QColor("#9e6a03" if is_current else "#623315"))
+            marks.append(sel)
+        self.editor.setExtraSelections(marks)
+        if not self.field.text():
+            self.count.setText("")
+        elif not matches:
+            self.count.setText("No results")
+        else:
+            more = "+" if len(matches) >= self._MAX_MARKS else ""
+            self.count.setText(f"{index} of {len(matches)}{more}" if index else f"{len(matches)}{more} found")
+        self.count.setStyleSheet("color:#f48771;" if self.field.text() and not matches else "")
+
+
 class QueryPane(QWidget):
     def __init__(self, name: str, text: str, parent=None):
         super().__init__(parent)
@@ -478,8 +625,16 @@ class QueryPane(QWidget):
         rlay.addWidget(self.table)
         rlay.addWidget(self.status)
 
+        self.find_bar = FindBar(self.editor)
+        top = QWidget()
+        tlay = QVBoxLayout(top)
+        tlay.setContentsMargins(0, 0, 0, 0)
+        tlay.setSpacing(0)
+        tlay.addWidget(self.find_bar)
+        tlay.addWidget(self.editor)
+
         vsplit = QSplitter(Qt.Vertical)
-        vsplit.addWidget(self.editor)
+        vsplit.addWidget(top)
         vsplit.addWidget(results)
         vsplit.setSizes([380, 340])
 
@@ -526,6 +681,12 @@ QToolBar { background:#252526; border:0; spacing:6px; padding:4px; }
 QToolBar QToolButton { color:#d4d4d4; padding:4px 8px; border-radius:4px; }
 QToolBar QToolButton:hover { background:#37373d; }
 QComboBox { background:#3c3c3c; color:#d4d4d4; padding:3px 6px; border-radius:4px; }
+#findBar { background:#252526; border-bottom:1px solid #3c3c3c; }
+#findBar QLineEdit { background:#3c3c3c; color:#d4d4d4; border:1px solid #3c3c3c;
+                     padding:2px 4px; border-radius:3px; }
+#findBar QLineEdit:focus { border:1px solid #007acc; }
+#findBar QPushButton { background:#3c3c3c; color:#d4d4d4; border:0; padding:2px; border-radius:3px; }
+#findBar QPushButton:hover { background:#505050; }
 QTreeWidget { background:#252526; color:#d4d4d4; border:0; outline:0; }
 QTreeWidget::item { padding:2px 0; }
 QTreeWidget::item:hover { background:#2a2d2e; }
@@ -625,7 +786,10 @@ class IdeWindow(QMainWindow):
             "Open side B next to A with a copy of the SQL, to run two versions and compare "
             "the results side by side (Ctrl+\\). Click into a side to make it the active one.")
         self.split_action.triggered.connect(self.toggle_split)
-        for a in (run, run_all, open_a, save_a, export, sync, translated, zoom_out, zoom_in,
+        find_a = QAction("⌕ Find", self)
+        find_a.setToolTip("Find text in the editor (Ctrl+F; F3 / Shift+F3 next / previous)")
+        find_a.triggered.connect(lambda: self.pane.find_bar.open_bar())
+        for a in (run, run_all, open_a, save_a, export, sync, translated, find_a, zoom_out, zoom_in,
                   self.split_action):
             tb.addAction(a)
         tb.addSeparator()
@@ -751,6 +915,16 @@ class IdeWindow(QMainWindow):
             QShortcut(QKeySequence(seq), self, lambda: self.zoom(-1))
         QShortcut(QKeySequence("Ctrl+0"), self, self.zoom_reset)
         QShortcut(QKeySequence("Ctrl+\\"), self, self.toggle_split)
+        QShortcut(QKeySequence.Find, self, lambda: self.pane.find_bar.open_bar())
+        QShortcut(QKeySequence("F3"), self, lambda: self._find_step(False))
+        QShortcut(QKeySequence("Shift+F3"), self, lambda: self._find_step(True))
+
+    def _find_step(self, backward: bool) -> None:
+        bar = self.pane.find_bar
+        if not bar.isVisible() or not bar.field.text():
+            bar.open_bar()
+        else:
+            bar.find(backward)
 
     # ---- Zoom ------------------------------------------------------------- #
     def zoom(self, delta: int) -> None:
