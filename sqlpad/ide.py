@@ -52,6 +52,21 @@ _KEYWORDS = (
 ).split()
 
 
+# words written before "(" that are not function calls
+_NOT_FUNCTIONS = frozenset(
+    "in exists values as on using over and or not into from join where select table any all "
+    "some partition by when then else case is like between with recursive union key "
+    "primary references unique check foreign index view".split())
+
+
+def _function_names(dialect) -> "frozenset | None":
+    """Built-in function names to colour for a dialect; None colours any name(."""
+    if dialect.key in ("mysql", "mysql_server"):
+        from .mysql.functions import MYSQL_FUNCTIONS
+        return MYSQL_FUNCTIONS
+    return None
+
+
 def _fmt(color: str, *, bold: bool = False, italic: bool = False) -> "QTextCharFormat":
     f = QTextCharFormat()
     f.setForeground(QColor(color))
@@ -65,10 +80,15 @@ def _fmt(color: str, *, bold: bool = False, italic: bool = False) -> "QTextCharF
 class SqlHighlighter(QSyntaxHighlighter):
     """Keyword / number / string / comment colouring for a dark theme."""
 
-    def __init__(self, document):
+    _CALL = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\(")
+
+    def __init__(self, document, functions=None):
         super().__init__(document)
         kw = _fmt("#4fc1ff", bold=True)
-        self.rules = [(re.compile(rf"\b{k}\b", re.IGNORECASE), kw) for k in _KEYWORDS]
+        self.keyword_rules = [(re.compile(rf"\b{k}\b", re.IGNORECASE), kw) for k in _KEYWORDS]
+        self.functions = functions                  # names to colour as functions; None = any name(
+        self._func_fmt = _fmt("#e5c07b")           # gold: distinct from text and keywords
+        self.rules = []                             # applied after functions: they win
         self.rules.append((re.compile(r"\b\d+(\.\d+)?\b"), _fmt("#b5cea8")))
         self.rules.append((re.compile(r"'[^']*'"), _fmt("#ce9178")))
         self.rules.append((re.compile(r'"[^"]*"'), _fmt("#ce9178")))
@@ -76,7 +96,23 @@ class SqlHighlighter(QSyntaxHighlighter):
         self.rules.append((re.compile(r"--[^\n]*"), _fmt("#6a9955", italic=True)))
         self._block_fmt = _fmt("#6a9955", italic=True)
 
+    def set_functions(self, functions) -> None:
+        """A set of lower-case function names (a dialect's built-ins), or None for any name(."""
+        if functions != self.functions:
+            self.functions = functions
+            self.rehighlight()
+
     def highlightBlock(self, text: str) -> None:  # noqa: N802 (Qt signature)
+        for pattern, fmt in self.keyword_rules:
+            for m in pattern.finditer(text):
+                self.setFormat(m.start(), m.end() - m.start(), fmt)
+        # a function is its name followed directly by "(" (MySQL wants no space there)
+        for m in self._CALL.finditer(text):
+            name = m.group(1).lower()
+            if name in _NOT_FUNCTIONS:
+                continue
+            if self.functions is None or name in self.functions:
+                self.setFormat(m.start(1), len(name), self._func_fmt)
         for pattern, fmt in self.rules:
             for m in pattern.finditer(text):
                 self.setFormat(m.start(), m.end() - m.start(), fmt)
@@ -849,6 +885,7 @@ class IdeWindow(QMainWindow):
 
     def _add_pane(self, name: str, text: str) -> "QueryPane":
         pane = QueryPane(name, text)
+        pane.highlighter.set_functions(_function_names(self.dialect))
         pane.editor.zoom_requested.connect(self.zoom)
         pane.table.zoom_requested.connect(self.zoom_grid)
         pane.table.insert_requested.connect(lambda t, p=pane: self._insert_into(p, t))
@@ -1238,6 +1275,8 @@ class IdeWindow(QMainWindow):
             pass
         self.con = new_con
         self.dialect = new
+        for pane in self.panes:
+            pane.highlighter.set_functions(_function_names(new))
         self.active_db = catalog.current_database(self.con)
         self._update_db_label()
         self.refresh_tree()
