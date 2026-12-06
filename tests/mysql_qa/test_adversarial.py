@@ -36,6 +36,9 @@ def rule_guards(q: QA) -> None:
     q.expect("SELECT COUNT(*) FROM users WHERE user_id = SOME (SELECT user_id FROM transactions)", [(6,)])
     q.expect("SELECT CASE WHEN country = 'IL' THEN 'Israel' ELSE 'Other' END 'Region', COUNT(*) 'Total' "
              "FROM users GROUP BY 1 ORDER BY 1", [("Israel", 3), ("Other", 4)])
+    # a string alias without AS right before ORDER BY / LIMIT (no FROM in between)
+    q.expect("SELECT 3 AS c,\n 7 'pct of total'\nORDER BY 1 DESC", [(3, 7)])
+    q.expect("SELECT 1/2 'x' LIMIT 1", [(0.5,)])
     q.expect("SELECT name FROM users WHERE country IN ('DE') AND name LIKE 'g%'", [("Gil",)])
     q.expect("SELECT TRIM(BOTH 'x' FROM 'xxaxx'), SUBSTRING('hello' FROM 2 FOR 3)", [("a", "ell")])
     q.run_sql("CREATE TABLE bt (a INT, b INT, flag BOOLEAN)")

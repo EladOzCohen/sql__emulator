@@ -122,7 +122,7 @@ def quote_names(toks: list[tr.Tok]) -> list[tr.Tok]:
         if t.kind == tr.PUNCT:
             depth += (t.text == "(") - (t.text == ")")
             continue
-        if t.kind != tr.WORD:
+        if t.kind != tr.WORD or t.text.startswith('"'):     # '"x"': string_aliases quoted it
             continue
         word = t.upper
         p, n = tr.prev_sig(toks, i), tr.next_sig(toks, i)
@@ -151,7 +151,7 @@ def quote_names(toks: list[tr.Tok]) -> list[tr.Tok]:
         if not quote and word not in _RESERVED and word not in ("END", "OFFSET") \
                 and not qualified and not called:
             # `COUNT(*) start`: DuckDB refuses many words as an alias without AS
-            ends_item = nxt is None or nxt.is_punct(",", ";", ")") or nxt.is_word("FROM")
+            ends_item = nxt is None or nxt.is_punct(",", ";", ")") or nxt.is_word(*_ITEM_END)
             quote = (ends_item and t.text[:1] != "@" and _ends_operand(toks, p)
                      and _in_select_list(toks, i)
                      and not (word in _UNITS and _in_interval(toks, i)))
@@ -176,6 +176,11 @@ DATE TIME TIMESTAMP ESCAPE COMMENT DEFAULT BINARY CHARSET CHARACTER ENGINE COLLA
 """.split())
 
 
+# words that end a SELECT-list item, besides FROM
+_ITEM_END = ("FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT",
+             "INTO", "WINDOW", "FOR")
+
+
 def string_aliases(toks: list[tr.Tok]) -> list[tr.Tok]:
     """`COUNT(*) 'Total'` / `user_id "id"`: an alias written as a string, without AS."""
     out = list(toks)
@@ -184,7 +189,8 @@ def string_aliases(toks: list[tr.Tok]) -> list[tr.Tok]:
             continue
         p, n = tr.prev_sig(toks, i), tr.next_sig(toks, i)
         nxt = toks[n] if n < len(toks) else None
-        if not (nxt is None or nxt.is_punct(",", ";", ")") or nxt.is_word("FROM")):
+        if not (nxt is None or nxt.is_punct(",", ";", ")") or nxt.is_word("FROM")
+                or (nxt.is_word(*_ITEM_END) and _in_select_list(toks, i))):   # SELECT 1 'x' ORDER BY ..
             continue
         if not _ends_operand(toks, p) or toks[p].kind == tr.STR:     # 'a' 'b' concatenates
             continue
@@ -193,7 +199,7 @@ def string_aliases(toks: list[tr.Tok]) -> list[tr.Tok]:
             continue
         if _in_interval(toks, i):
             continue
-        out[i] = tr.Tok(tr.WORD, tr.quote_ident(t.value), t.value)
+        out[i] = tr.Tok(tr.WORD, tr.quote_ident(t.value), t.value)   # quote_names leaves it
     return out
 
 

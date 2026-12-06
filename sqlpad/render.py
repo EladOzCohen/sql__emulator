@@ -115,16 +115,22 @@ def statement_at(sql: str, pos: int, dialect: str = "standard") -> str | None:
 
     Falls back to the last statement starting before `pos`, then the first.
     """
+    span = statement_span_at(sql, pos, dialect)
+    return span[0] if span else None
+
+
+def statement_span_at(sql: str, pos: int, dialect: str = "standard") -> tuple[str, int] | None:
+    """(statement, index in `sql` where it starts) for the cursor at `pos`; see statement_at."""
     spans = list(iter_statements(sql, dialect))
     if not spans:
         return None
-    chosen: str | None = None
+    chosen = None
     for text, start, end in spans:
         if start <= pos <= end:
-            return text
+            return text, start
         if start <= pos:
-            chosen = text
-    return chosen if chosen is not None else spans[0][0]
+            chosen = (text, start)
+    return chosen if chosen is not None else (spans[0][0], spans[0][1])
 
 
 def strip_comments_head(stmt: str) -> str:

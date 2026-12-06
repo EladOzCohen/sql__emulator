@@ -67,6 +67,41 @@ def _function_names(dialect) -> "frozenset | None":
     return None
 
 
+_DUCK_LINE = re.compile(r"^LINE (\d+):", re.MULTILINE)
+_MYSQL_LINE = re.compile(r"\bat line (\d+)\b")
+
+
+def _editor_lines(error: str, statement: str, translated: "str | None", stmt_line: int) -> str:
+    """Engines count lines from the start of the statement; show the editor's line instead.
+
+    `stmt_line` is the editor line (0-based) where `statement` starts. With a translation
+    the engine saw other text: map only when it kept the statement's line breaks.
+    """
+    if translated is not None and translated.count("\n") != statement.count("\n"):
+        return _DUCK_LINE.sub(r"LINE \1 (of the SQL as run):", error)
+
+    def duck(m: "re.Match") -> str:
+        return f"LINE {stmt_line + int(m.group(1))}:"
+
+    out, pos = [], 0
+    for m in _DUCK_LINE.finditer(error):        # keep the "^" under the same character
+        new = duck(m)
+        out.append(error[pos:m.start()] + new)
+        pos = m.end()
+        line_end = error.find("\n", pos)
+        if line_end >= 0:
+            caret_end = error.find("\n", line_end + 1)
+            caret_end = len(error) if caret_end < 0 else caret_end
+            caret = error[line_end + 1:caret_end]
+            if caret.strip() == "^":
+                grow = len(new) - len(m.group(0))
+                out.append(error[pos:line_end + 1] + " " * grow + caret)
+                pos = caret_end
+    out.append(error[pos:])
+    error = "".join(out)
+    return _MYSQL_LINE.sub(lambda m: f"at line {stmt_line + int(m.group(1))}", error)
+
+
 def _fmt(color: str, *, bold: bool = False, italic: bool = False) -> "QTextCharFormat":
     f = QTextCharFormat()
     f.setForeground(QColor(color))
@@ -1017,18 +1052,27 @@ class IdeWindow(QMainWindow):
     # ---- Actions ---------------------------------------------------------- #
     def _current_sql(self) -> str:
         """The selection, or the statement under the cursor."""
+        return self._current_sql_and_line()[0]
+
+    def _current_sql_and_line(self) -> tuple[str, int]:
+        """(the selection or the statement under the cursor, its first editor line, 0-based)."""
         cursor = self.editor.textCursor()
         selected = cursor.selectedText()
         if selected.strip():
             # QPlainTextEdit uses U+2029 as the newline in selected text
-            return selected.replace("\u2029", "\n")
-        return render.statement_at(self.editor.toPlainText(), cursor.position(), self.dialect.key) or ""
+            line = self.editor.document().findBlock(cursor.selectionStart()).blockNumber()
+            return selected.replace("\u2029", "\n"), line
+        text = self.editor.toPlainText()
+        span = render.statement_span_at(text, cursor.position(), self.dialect.key)
+        if span is None:
+            return "", 0
+        return span[0], text.count("\n", 0, span[1])
 
     def run_current(self) -> None:
-        self._execute(self._current_sql())
+        self._execute(*self._current_sql_and_line())
 
     def run_all(self) -> None:
-        self._execute(self.editor.toPlainText())
+        self._execute(self.editor.toPlainText(), 0)
 
     def show_translation(self) -> None:
         """Show the DuckDB SQL that the current dialect would run (no execution)."""
@@ -1055,20 +1099,22 @@ class IdeWindow(QMainWindow):
         lay.addWidget(view)
         box.exec_()
 
-    def _execute(self, sql: str) -> None:
-        statements = render.split_statements(sql, self.dialect.key)
+    def _execute(self, sql: str, first_line: int = 0) -> None:
+        """Run the statements in `sql`; `first_line` is the editor line (0-based) of sql[0]."""
+        statements = [(text, start) for text, start, _end in render.iter_statements(sql, self.dialect.key)]
         if not statements:
             self.set_status("nothing to run")
             return
         last = None
         total_ms = 0.0
-        for stmt in statements:
+        for stmt, start in statements:
             res = core.run_statement(self.con, stmt, self.dialect)
             total_ms += res.elapsed_ms
             if not res.ok:
                 self._clear_table()
                 self.last_result = None
-                message = f"✗ {res.error}"
+                stmt_line = first_line + sql.count("\n", 0, start)
+                message = f"✗ {_editor_lines(res.error, stmt, res.translated, stmt_line)}"
                 if res.translated:      # errors refer to the DuckDB SQL: show it
                     message += f"\nran as (DuckDB): {' '.join(res.translated.split())[:300]}"
                 self.set_status(message, error=True)
@@ -1328,7 +1374,8 @@ class IdeWindow(QMainWindow):
 
     def set_status(self, text: str, error: bool = False) -> None:
         self.status.setText(text)
-        self.status.setStyleSheet("color:#f48771;" if error else "color:#9cdcfe;")
+        # errors in a fixed-width font, so DuckDB's "^" lands under the right character
+        self.status.setStyleSheet("color:#f48771; font-family:Consolas;" if error else "color:#9cdcfe;")
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt signature)
         try:
